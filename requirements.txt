@@ -1,0 +1,10 @@
+# JADX AI Analyzer
+#
+# Python 依赖: 无 (仅使用标准库)
+#   os, sys, subprocess, re, json, base64, argparse, platform, shutil,
+#   struct, threading, queue, textwrap, zipfile, pathlib, xml.etree, datetime, tkinter
+#
+# 外部工具 (已捆绑在 bin/ + lib/):
+#   - JADX 1.5.5         — APK 反编译
+#   - apktool.jar        — Smali 导出 (可选)
+#   - Java JDK >= 11     — 运行 JADX/apktool
