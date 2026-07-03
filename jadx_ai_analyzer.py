@@ -515,9 +515,28 @@ class APKAnalyzer:
 
     # ── JADX 查找 ──────────────────────────
 
+    def _ensure_exec(self, path):
+        """Linux 下确保 jadx 可执行"""
+        if not platform.system() == 'Windows':
+            try:
+                if not os.access(path, os.X_OK):
+                    os.chmod(path, os.stat(path).st_mode | 0o111)
+                    self._log(f'[*] 修复执行权限: {path}')
+            except Exception:
+                pass
+
     def _find_jadx(self, user_path=None):
-        if user_path and os.path.exists(user_path):
-            return user_path
+        if user_path:
+            up = Path(user_path)
+            if up.exists():
+                self._ensure_exec(str(up))
+                return str(up)
+            # Linux 下自动补 .bat 后缀尝试
+            if platform.system() != 'Windows' and not user_path.endswith('.bat'):
+                for alt in [up.parent / f'{up.name}.bat', up.parent / f'{up.name}.sh']:
+                    if alt.exists():
+                        self._ensure_exec(str(alt))
+                        return str(alt)
         base_dir = Path(sys.argv[0]).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
         is_win = platform.system() == 'Windows'
         jadx_name = 'jadx.bat' if is_win else 'jadx'
@@ -529,6 +548,7 @@ class APKAnalyzer:
             base_dir / jadx_name,
         ]:
             if c.exists():
+                self._ensure_exec(str(c))
                 return str(c)
 
         # PATH 搜索
@@ -2569,12 +2589,20 @@ def run_gui():
             is_win = platform.system() == 'Windows'
             jadx_name = 'jadx.bat' if is_win else 'jadx'
 
+            def ensure_exec(p):
+                if not is_win and os.access(p, os.F_OK) and not os.access(p, os.X_OK):
+                    try:
+                        os.chmod(p, os.stat(p).st_mode | 0o111)
+                    except Exception:
+                        pass
+
             for c in [
                 bd/'bin'/jadx_name,
                 bd/'jadx'/'bin'/jadx_name,
                 bd/jadx_name,
             ]:
                 if c.exists():
+                    ensure_exec(str(c))
                     self.jadx_var.set(str(c))
                     return
 
