@@ -520,25 +520,24 @@ class APKAnalyzer:
             return user_path
         base_dir = Path(sys.argv[0]).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
         is_win = platform.system() == 'Windows'
-        candidates = []
-        if is_win:
-            candidates = [
-                base_dir / 'bin' / 'jadx.bat',
-                base_dir / 'jadx' / 'bin' / 'jadx.bat',
-            ]
-        else:
-            candidates = [
-                base_dir / 'bin' / 'jadx',
-                base_dir / 'jadx' / 'bin' / 'jadx',
-            ]
-        for c in candidates:
+        jadx_name = 'jadx.bat' if is_win else 'jadx'
+
+        # 脚本同级目录下搜索
+        for c in [
+            base_dir / 'bin' / jadx_name,
+            base_dir / 'jadx' / 'bin' / jadx_name,
+            base_dir / jadx_name,
+        ]:
             if c.exists():
                 return str(c)
-        for cmd in (['jadx.bat', 'jadx'] if is_win else ['jadx', 'jadx.bat']):
-            if shutil.which(cmd):
+
+        # PATH 搜索
+        for name in (['jadx.bat', 'jadx'] if is_win else ['jadx', 'jadx.bat']):
+            found = shutil.which(name)
+            if found:
                 try:
-                    subprocess.run([cmd, '--version'], capture_output=True, check=True)
-                    return cmd
+                    subprocess.run([found, '--version'], capture_output=True, check=True)
+                    return found
                 except Exception:
                     continue
         return None
@@ -2273,8 +2272,8 @@ def run_cli(args):
                 output_dir=args.output,
                 jadx_path=args.jadx,
                 enable_smali=False,
-                enable_scan=not args.skip_scan,
-                enable_so=not args.skip_so,
+                enable_scan=not args.no_scan,
+                enable_so=not args.no_so,
             )
             analyzer.run()
         except FileNotFoundError as e:
@@ -2567,18 +2566,31 @@ def run_gui():
 
         def _auto_jadx(self):
             bd = Path(__file__).parent
-            for c in [bd/"bin"/"jadx.bat", bd/"bin"/"jadx", bd/"jadx"/"bin"/"jadx.bat"]:
+            is_win = platform.system() == 'Windows'
+            jadx_name = 'jadx.bat' if is_win else 'jadx'
+
+            for c in [
+                bd/'bin'/jadx_name,
+                bd/'jadx'/'bin'/jadx_name,
+                bd/jadx_name,
+            ]:
                 if c.exists():
                     self.jadx_var.set(str(c))
                     return
-            j = shutil.which("jadx") or shutil.which("jadx.bat")
-            if j:
-                self.jadx_var.set(j)
-                return
+
+            for name in (['jadx.bat', 'jadx'] if is_win else ['jadx', 'jadx.bat']):
+                j = shutil.which(name)
+                if j:
+                    self.jadx_var.set(j)
+                    return
             self._log(f'[!] {self.l["jadx_not_found"]}')
 
         def _browse_jadx(self):
-            p = filedialog.askopenfilename(title="", filetypes=[("Executable","*.bat;*.exe;*.sh"),("All","*.*")])
+            is_win = platform.system() == 'Windows'
+            if is_win:
+                p = filedialog.askopenfilename(title="", filetypes=[("Executable", "*.bat;*.exe;*.sh"), ("All", "*.*")])
+            else:
+                p = filedialog.askopenfilename(title="", filetypes=[("Executable", "*.sh;*"), ("All", "*.*")])
             if p:
                 self.jadx_var.set(p)
 
@@ -2704,15 +2716,16 @@ def main():
         run_gui()
     else:
         # 有参数 → CLI
+        jadx_example = './bin/jadx.bat' if platform.system() == 'Windows' else './bin/jadx'
         parser = argparse.ArgumentParser(
             description='JADX AI Analyzer — APK 逆向辅助工具',
             formatter_class=argparse.RawDescriptionHelpFormatter,
-            epilog=textwrap.dedent('''\
+            epilog=textwrap.dedent(f'''\
                 示例:
                   %(prog)s target.apk                    # CLI 模式 (默认全量分析)
                   %(prog)s target.apk --no-scan           # 仅逆向导出，不做安全扫描
                   %(prog)s apk/ --batch                   # 批量分析目录下所有 APK
-                  %(prog)s target.apk --jadx ./bin/jadx.bat --no-so  # 指定 JADX，跳过 SO
+                  %(prog)s target.apk --jadx {jadx_example} --no-so  # 指定 JADX，跳过 SO
                   %(prog)s                               # 启动 GUI
             '''),
         )
