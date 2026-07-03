@@ -602,9 +602,13 @@ class APKAnalyzer:
             self._log('[-] 反编译超时 (10分钟)')
             return False
 
-        # Show progress from jadx output
+        # Show progress from jadx output (忽略 "finished with errors" — 部分类无法反编译是正常现象)
+        has_jadx_errors = False
         if result.stdout:
             for line in result.stdout.splitlines():
+                if 'finished with errors' in line.lower():
+                    has_jadx_errors = True
+                    continue
                 if 'progress' in line.lower() or 'ERROR' in line:
                     self._log(f'  {line.strip()}')
         # JADX 不会输出 100%，补一条
@@ -633,6 +637,10 @@ class APKAnalyzer:
         if os.path.exists(os.path.join(self.export_dir, 'lib')):
             self.lib_dir = os.path.join(self.export_dir, 'lib')
             self._log(f'[+] 发现 lib 目录: {self.lib_dir}')
+
+        if has_jadx_errors:
+            self._log('[i] JADX "finished with errors" 属于正常情况 — '
+                      '部分框架/依赖类无法反编译，不影响分析结果')
 
         return True
 
