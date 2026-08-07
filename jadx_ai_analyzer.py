@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-JADX AI Analyzer — APK 逆向辅助工具
+JADX AI Analyzer — Java/Android 逆向辅助工具
 ===============================
-安全人员结合 JADX + AI 分析 APK 的集成工具。
+安全人员结合 JADX + AI 分析 APK、XAPK、JAR、AAR、DEX、CLASS、ZIP、SMALI 等 Java 字节码的集成工具。
 功能: 反编译导出 + SO 调用链分析 + 安全风险合规检查
 
 用法:
     python jadx_ai_analyzer.py              # 启动 GUI (默认)
-    python jadx_ai_analyzer.py target.apk   # CLI 模式
+    python jadx_ai_analyzer.py target.apk   # CLI 模式 (也支持 .xapk/.jar/.aar/.dex/.class/.zip/.smali)
     python jadx_ai_analyzer.py -h           # 帮助
 """
 
@@ -18,6 +18,11 @@ from datetime import datetime
 
 # Packer signatures adapted from ApkCheckPack doc/apkpackdata.json.
 PACKER_RULES = json.loads('{"360\\u52a0\\u56fa":{"sopath":["assets/libjiagu.so"],"soname":["libjiagu.so","libjgdtc.so","libjgdtc_a64.so","libjgdtc_art.so","libjgdtc_x64.so","libjgdtc_x86.so","libjiagu.so","libjiagu_a64.so","libjiagu_art.so","libjiagu_ls.so","libjiagu_x64.so","libjiagu_x86.so","libprotectClass.so","libSafeManageService.so"],"other":["assets/.appkey"],"soregex":["libjiagu\\\\_...\\\\.so","libjgdtc\\\\_...\\\\.so"]},"APKProtect":{"sopath":[],"soname":["libAPKProtect.so"],"other":[],"soregex":[]},"apktoolplus":{"sopath":["lib/armeabi/libapktoolplus_jiagu.so"],"soname":["libapktoolplus_jiagu.so"],"other":["assets/jiagu_data.bin","assets/sign.bin"],"soregex":[]},"CFCA\\u52a0\\u56fa":{"sopath":[],"soname":["libbasec.so","libbasec_x86.so","libsecenh.so","libsecenh_a64.so","libsecenh_x86.so"],"other":["my_classes.jar"],"soregex":[]},"DexProtect\\u52a0\\u56fa":{"sopath":[],"soname":[],"other":["assets/classes.dex.dat","dp.arm-v7.so.dat","dp.arm.so.dat"],"soregex":[]},"OPPO\\u5e94\\u7528\\u52a0\\u56fa":{"sopath":[],"soname":["OPPOProtect.so","OPPOProtect2019.so"],"other":[],"soregex":["OPPOProtect\\\\d\\\\d\\\\d\\\\d\\\\.so"]},"OPPO\\u5b89\\u5168\\u68c0\\u6d4bSDK":{"sopath":["jni/arm64-v8a/libomesStdSco.so","jni/armeabi-v7a/libomesStdSco.so","jni/x86/libomesStdSco.so","jni/x86_64/libomesStdSco.so"],"soname":["libomesStdSco.so"],"other":[],"soregex":[]},"UU\\u5b89\\u5168\\u52a0\\u56fa":{"sopath":["assets/libuusafe.jar.so","assets/libuusafe.so","lib/armeabi/libuusafeempty.so"],"soname":["libuusafe.jar.so","libuusafe.so","libuusafeempty.so"],"other":[],"soregex":[]},"\\u4e2d\\u56fd\\u79fb\\u52a8\\u52a0\\u56fa":{"sopath":["lib/armeabi/libcmvmp.so","lib/armeabi/libmogosec_dex.so","lib/armeabi/libmogosec_sodecrypt.so","lib/armeabi/libmogosecurity.so"],"soname":["libcmvmp.so","libmogosec_dex.so","libmogosec_sodecrypt.so","libmogosecurity.so","ibmogosecurity.so"],"other":["assets/mogosec_classes","assets/mogosec_data","assets/mogosec_dexinfo","assets/mogosec_march"],"soregex":[]},"\\u51e0\\u7ef4\\u5b89\\u5168":{"sopath":["lib/armeabi/kdpdata.so","lib/armeabi/libkdp.so","lib/armeabi/libkwscmm.so","lib/arm64-v8a/libkadp.so","lib/arm64-v8a/libkiwi_dumper.so","lib/arm64-v8a/libkiwicrash.so","lib/arm64-v8a/libKwProtectSDK.so","lib/arm64-v8a/libkwdataenc.so"],"soname":["kdpdata.so","libkdp.so","libkwscmm.so","libkwscr.so","libkwslinker.so","libkadp.so","libkiwi_dumper.so","libkiwicrash.so","libKwProtectSDK.so","libkwdataenc.so"],"other":["assets/dex.dat"],"soregex":[]},"\\u542f\\u660e\\u661f\\u8fb0":{"sopath":[],"soname":["libvenSec.so","libvenustech.so"],"other":[],"soregex":[]},"\\u5a1c\\u8fe6\\u52a0\\u56fa":{"sopath":[],"soname":["libchaosvmp.so","libddog.so","libfdog.so","libhdog.so"],"other":[],"soregex":["lib.dog\\\\.so"]},"\\u5a1c\\u8fe6\\u52a0\\u56fa\\uff08\\u4f01\\u4e1a\\u7248\\uff09":{"sopath":[],"soname":["libedog.so"],"other":[],"soregex":[]},"\\u5a1c\\u8fe6\\u52a0\\u56fa\\uff08\\u5f00\\u53d1\\u8005\\u8bd5\\u7528\\u7248-VMP\\uff09":{"sopath":[],"soname":["libvdog-x86.so","libvdog.so"],"other":[],"soregex":["libvdog\\\\-...\\\\.so"]},"\\u5a1c\\u8fe6\\u52a0\\u56fa\\uff08\\u65b0\\u72482022\\uff09":{"sopath":["lib/armeabi/libxloader.so","lib/armeabi-v7a/libxloader.so","lib/arm64-v8a/libxloader.so"],"soname":["libxloader.so"],"other":["assets/maindata/fake_classes.dex"],"soregex":[]},"\\u6886\\u6886\\u5b89\\u5168\\uff08\\u4f01\\u4e1a\\u7248\\uff09":{"sopath":[],"soname":["libDexHelper-x86.so","libDexHelper.so"],"other":[],"soregex":["libDexHelper\\\\-...\\\\.so"]},"\\u6886\\u6886\\u5b89\\u5168\\uff08\\u514d\\u8d39\\u7248\\uff09":{"sopath":["lib/armeabi/libSecShell-x86.so","lib/armeabi/libSecShell.so"],"soname":["libSecShell_art.so","libSecShell.so","libSecShel1.so","libsecexe.so","libsecmain.so"],"other":["assets/secData0.jar"],"soregex":[]},"\\u6886\\u6886\\u5b89\\u5168\\uff08\\u5b9a\\u5236\\u7248\\uff09":{"sopath":["lib/armeabi/DexHelper.so"],"soname":["DexHelper.so"],"other":["assets/classes.jar"],"soregex":[]},"\\u6d77\\u4e91\\u5b89\\u52a0\\u56fa":{"sopath":["lib/armeabi/libitsec.so"],"soname":["libitsec.so"],"other":["assets/itse"],"soregex":[]},"\\u6df1\\u76fe\\u5b89\\u5168\\u52a0\\u56fa\\uff08Virbox Protector\\uff09":{"sopath":[],"soname":["ibvirbox32.so","libvirbox64.so"],"other":[],"soregex":["libvirbox..\\\\.so"]},"\\u7231\\u52a0\\u5bc6":{"sopath":["assets/ijm_lib/armeabi/libexec.so","assets/ijm_lib/X86/libexec.so","lib/armeabi/libexecmain.so"],"soname":["libexecmain.so","libexec.so"],"other":["assets/af.bin","assets/signed.bin","ijiami.dat"],"soregex":[]},"\\u7231\\u52a0\\u5bc63\\u4ee3\\u58f3":{"sopath":[],"soname":["libexecv3.so"],"other":["assets/ijiami3.ajm"],"soregex":[]},"\\u7231\\u52a0\\u5bc65\\u4ee3\\u58f3":{"sopath":["assets/libijmDataEncryption.so"],"soname":["libijmDataEncryption.so"],"other":["assets/IJMDal.Data"],"soregex":[]},"\\u7231\\u52a0\\u5bc6\\u4f01\\u4e1a\\u7248":{"sopath":[],"soname":[],"other":["assets/ijiami.ajm"],"soregex":[]},"\\u73ca\\u745a\\u7075\\u5fa1":{"sopath":["assets/libreincp.so","assets/libreincp_x86.so"],"soname":["libreincp.so","libreincp_x86.so"],"other":[],"soregex":["libreincp\\\\_...\\\\.so"]},"\\u745e\\u661f\\u52a0\\u56fa":{"sopath":[],"soname":["librsprotect.so"],"other":[],"soregex":[]},"\\u767e\\u5ea6\\u52a0\\u56fa":{"sopath":["lib/armeabi/libbaiduprotect.so"],"soname":["libbaiduprotect.so","libbaiduprotect_art.so","libbaiduprotect_x86.so"],"other":["assets/baiduprotect.jar","assets/baiduprotect1.jar"],"soregex":[]},"\\u76db\\u5927\\u52a0\\u56fa":{"sopath":[],"soname":["libapssec.so"],"other":[],"soregex":[]},"\\u7f51\\u6613\\u6613\\u76fe":{"sopath":[],"soname":["libnesec.so"],"other":[],"soregex":[]},"\\u7f51\\u79e6\\u52a0\\u56fa\\uff08\\u56fd\\u4fe1\\u7075\\u901a\\uff09":{"sopath":[],"soname":["libnqshield.so"],"other":[],"soregex":[]},"\\u817e\\u8bafBugly":{"sopath":["lib/arm64-v8a/libBugly.so"],"soname":["libBugly.so"],"other":[],"soregex":[]},"\\u817e\\u8baf\\u4e50\\u56fa\\uff08VMP\\uff09":{"sopath":["lib/arm64-v8a/libxgVipSecurity.so","lib/armeabi-v7a/libxgVipSecurity.so"],"soname":["libxgVipSecurity.so"],"other":[],"soregex":[]},"\\u817e\\u8baf\\u4e50\\u56fa\\uff08\\u65e7\\u7248\\uff09":{"sopath":["lib/armeabi/libshella-xxxx.so","lib/armeabi/libshellx-xxxx.so"],"soname":["liblegudb.so","libshel1x.so","libshell.so","libshella-2.10.2.3.so","libshella-2.9.0.2.so","libshella-4.1.0.15.so","libshella-4.1.0.19.so","libshella.so","libshellx.so","libtup.so"],"other":["lib/armeabi/mix.dex","lib/armeabi/mixz.dex","tencent_stub"],"soregex":["libshella\\\\-\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.\\\\d+\\\\.so","libWSSec(V?)\\\\.so"]},"\\u817e\\u8baf\\u4e91\\u52a0\\u56fa":{"sopath":["assets/libshellx-super.2021.so","lib/armeabi/libshell-super.2019.so","lib/armeabi/libshell-super.2020.so","lib/armeabi/libshell-super.2021.so"],"soname":["libshell-super.2019.so","libshellx-super.2021.so"],"other":["tencent_sub"],"soregex":["libshellx\\\\-super\\\\.\\\\d+\\\\.so","libshell\\\\-super\\\\.\\\\d+\\\\.so","libshell\\\\-superv(.*)\\\\.\\\\d{4}\\\\.so"]},"\\u817e\\u8baf\\u4e91\\u79fb\\u52a8\\u5e94\\u7528\\u5b89\\u5168":{"sopath":[],"soname":[],"other":["0000000lllll.dex","00000olllll.dex","000O00ll111l.dex","00O000ll111l.dex","0OO00l111l1l","o0oooOO0ooOo.dat"],"soregex":[]},"\\u817e\\u8baf\\u4e91\\u79fb\\u52a8\\u5e94\\u7528\\u5b89\\u5168\\uff08\\u817e\\u8baf\\u5fa1\\u5b89\\u5168\\uff09":{"sopath":[],"soname":["libBugly-yaq.so","libshell-super.2019.so","libshellx-super.2019.so","libzBugly-yaq.so"],"other":["000000011111.dex","000000111111.dex","000001111111","00000o11111.dex","o0ooo000oo0o.dat","t86","tosprotection","tosversion"],"soregex":[]},"\\u817e\\u8baf\\u52a0\\u56fa":{"sopath":[],"soname":["libshell.so"],"other":[],"soregex":[]},"\\u817e\\u8baf\\u624b\\u6e38\\u52a0\\u56fa":{"sopath":[],"soname":["libtprt.so"],"other":[],"soregex":[]},"\\u817e\\u8baf\\u5fa1\\u5b89\\u5168":{"sopath":["assets/libtosprotection.armeabi-v7a.so","assets/libtosprotection.armeabi.so","assets/libtosprotection.x86.so","lib/armeabi/libtest.so","lib/armeabi/libTmsdk-xxx-mfr.so"],"soname":["libtosprotection.armeabi-v7a.so","libtosprotection.armeabi.so","libtosprotection.x86.so"],"other":["assets/tosversion"],"soregex":["libtosprotection\\\\..+\\\\.so"]},"\\u86ee\\u7280\\u52a0\\u56fa":{"sopath":["assets/mxsafe/arm64-v8a/libdSafeShell.so","assets/mxsafe/x86_64/libdSafeShell.so","assets/mx/lib/arm64-v8a/libmxacc.so","assets/mx/lib/x86_64/libmxacc.so"],"soname":["libdSafeShell.so","libmxacc.so","libmanxi.so"],"other":["assets/mxsafe.config","assets/mxsafe.data","assets/mxsafe.jar"],"soregex":[]},"\\u901a\\u4ed8\\u76fe":{"sopath":[],"soname":["libNSaferOnly.so","libegis.so","libgeiri.so","libgeiri-x86.so"],"other":[],"soregex":[]},"\\u963f\\u91cc\\u4e91\\u52a0\\u56fa":{"sopath":[],"soname":["libdemolish.so","libdemolishdata.so"],"other":[],"soregex":[]},"\\u963f\\u91cc\\u52a0\\u56fa":{"sopath":["assets/armeabi/libzuma.so","assets/libpreverify1.so","assets/libzuma.so","assets/libzumadata.so"],"soname":["libzuma.so","libpreverify1.so","libmobisec.so","libsgmain.so","libsgsecuritybody.so"],"other":["aliprotect.dat"],"soregex":[]},"\\u963f\\u91cc\\u805a\\u5b89\\u5168":{"sopath":["assets/armeabi/libfakejni.so","assets/libpreverify1.so","assets/libzuma.so","assets/libzumadata.so"],"soname":["libdemolish.so","libdemolishdata.so","libfakejni.so","libmobisec.so","libpreverify1.so","libsgmain.so","libsgsecuritybody.so","libzumadata.so"],"other":["aliprotect.dat"],"soregex":[]},"\\u9876\\u50cf\\u79d1\\u6280":{"sopath":["lib/armeabi/libx3g.so","lib/arm64-v8a/libsys_misc.so"],"soname":["libx3g.so","libjni.so","libsys_misc.so"],"other":[],"soregex":[]},"google(play)\\u52a0\\u56fa":{"sopath":["lib/arm64-v8a/libpairipcore.so","lib/armeabi-v7a/libpairipcore.so","lib/x86_64/libpairipcore.so","lib/x86/libpairipcore.so"],"soname":["libpairipcore.so"],"other":[],"soregex":[]},"LIAPP\\u52a0\\u56fa":{"sopath":[],"soname":[],"other":["assets/LIAPP.ini","assets/pkgInfo.txt"],"soregex":["com\\\\..+UnityDataAssetPack.+\\\\.apk$","com\\\\..+AddressablesAssetPack.+\\\\.apk$"]},"XAPK\\u5185\\u5d4c":{"sopath":[],"soname":[],"other":[],"soregex":["config\\\\..+\\\\.apk$","com\\\\..+\\\\..+\\\\.apk$"]},"appguard.us\\u52a0\\u56fa":{"sopath":["lib/arm64-v8a/libAppGuard.so","lib/arm64-v8a/libdiresu.so"],"soname":["libloader.so","libAppGuard.so","libAppGuard-x86.so","libdiresu.so"],"other":[],"soregex":[],"jclass":["AppGuard$IOnLoadInformation","AppGuard$VersionInformation","Lcom/nhnent/appguard/AppGuard"]},"G-Presto\\u52a0\\u56fa":{"sopath":["lib/arm64-v8a/libATG_L.so"],"soname":["libATG_D.so","libATG_H.so","libATG_L.so"],"other":["assets/ATG_E.sec","assets/ATG_E_x64.sec","assets/ATG_E_x86.sec","assets/ATG_E_x86_64.sec"],"soregex":[],"jclass":["Lcom/bishopsoft/Presto","Presto_Init","ATG_H init"]},"\\u80fd\\u4fe1\\u5b89\\u79d1\\u6280":{"sopath":[],"soname":["libzprotect.so"],"other":[],"soregex":[]},"\\u672a\\u77e5\\u5382\\u5546":{"sopath":[],"soname":["libapk-protect.so"],"other":[],"soregex":[]}}')
+
+# 支持的文件扩展名 (JADX 可反编译的全部 Java/Android 类型)
+SUPPORTED_EXTS = {'.apk', '.jar', '.aar', '.dex', '.class', '.zip', '.xapk', '.smali'}
+# 仅 APK 类文件才有的特性 (Manifest, lib/, 加固检测等)
+APK_LIKE_EXTS = {'.apk', '.xapk', '.zip'}
 
 class AnalysisStopped(Exception):
     pass
@@ -443,7 +448,28 @@ def _find_parent_class(node):
 # ═══════════════════════════════════
 
 class APKAnalyzer:
-    """APK 逆向分析引擎"""
+    """APK / Java 逆向分析引擎 (支持 APK, JAR, AAR, DEX, CLASS)"""
+
+    @staticmethod
+    def _detect_file_type(path):
+        ext = Path(path).suffix.lower()
+        if ext in SUPPORTED_EXTS:
+            return ext
+        # 无后缀或未知后缀，尝试 zipfile 探测
+        try:
+            if zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path) as zf:
+                    names = zf.namelist()
+                    if any(n.endswith('.dex') for n in names):
+                        return '.apk'
+                    if any(n.endswith('.class') or n.endswith('.jar') for n in names):
+                        return '.jar'
+                    if any(n.startswith('res/') or n == 'AndroidManifest.xml' for n in names):
+                        return '.apk'
+                return '.zip'
+        except Exception:
+            pass
+        return ext or '.unknown'
 
     def __init__(self, apk_path, output_dir=None, jadx_path=None,
                  enable_smali=False, enable_scan=True, enable_so=True,
@@ -451,7 +477,10 @@ class APKAnalyzer:
                  packer_confirm_callback=None):
         self.apk_path = apk_path
         if not os.path.exists(apk_path):
-            raise FileNotFoundError(f'APK 文件不存在: {apk_path}')
+            raise FileNotFoundError(f'文件不存在: {apk_path}')
+
+        self.file_ext = self._detect_file_type(apk_path)
+        self.is_apk_like = self.file_ext in APK_LIKE_EXTS
 
         self.apk_name = Path(apk_path).stem
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -645,7 +674,9 @@ class APKAnalyzer:
         return True
 
     def _extract_libs_from_apk(self):
-        """直接从 APK (zip) 提取 lib/ 作为 JADX fallback"""
+        """从 APK/JAR (zip) 提取 lib/ 作为 JADX fallback"""
+        if not self.is_apk_like:
+            return
         if os.path.exists(self.lib_dir) and any(f.endswith('.so') for _, _, fs in os.walk(self.lib_dir) for f in fs):
             return  # JADX 已经提取
         self._log('[*] 尝试从 APK 直接提取 lib/ 目录...')
@@ -653,7 +684,6 @@ class APKAnalyzer:
             with zipfile.ZipFile(self.apk_path) as zf:
                 lib_entries = [n for n in zf.namelist() if n.startswith('lib/') and not n.endswith('/')]
                 if not lib_entries:
-                    self._log('  [-] APK 内无 lib/')
                     return
                 os.makedirs(self.lib_dir, exist_ok=True)
                 for entry in lib_entries:
@@ -662,7 +692,7 @@ class APKAnalyzer:
                 self._log(f'[+] 从 APK 提取 {so_count} 个 .so 文件到 {self.lib_dir}')
                 self.lib_dir = os.path.join(self.export_dir, 'lib')
         except Exception as e:
-            self._log(f'[-] APK lib 提取失败: {e}')
+            self._log(f'[-] lib 提取失败: {e}')
 
     # ── Smali 导出 (apktool) ─
 
@@ -759,41 +789,42 @@ class APKAnalyzer:
 
     def _extract_basic_metadata(self):
         """提取包名和版本 (始终执行，不依赖 enable_scan)"""
-        # 1) 尝试解析 Manifest
-        for mp in [os.path.join(self.resources_dir, 'AndroidManifest.xml'),
-                   os.path.join(self.export_dir, 'AndroidManifest.xml')]:
-            if not os.path.exists(mp):
-                continue
-            try:
-                tree = ET.parse(mp)
-                root = tree.getroot()
-                ns = '{http://schemas.android.com/apk/res/android}'
-                pkg = root.attrib.get('package', '') or ''
-                ver = root.attrib.get(f'{ns}versionName', '') or ''
-                if pkg:
-                    self.report['findings']['package'] = pkg
-                if ver:
-                    self.report['findings']['version'] = ver
-                return
-            except Exception:
-                # 二进制 XML fallback: 提取字符串
+        # 1) APK 类文件尝试解析 Manifest
+        if self.is_apk_like:
+            for mp in [os.path.join(self.resources_dir, 'AndroidManifest.xml'),
+                       os.path.join(self.export_dir, 'AndroidManifest.xml')]:
+                if not os.path.exists(mp):
+                    continue
                 try:
-                    raw = open(mp, 'rb').read()
-                    texts = re.findall(rb'[\x20-\x7e]{4,}', raw)
-                    decoded = [t.decode('ascii', errors='ignore') for t in texts]
-                    for t in decoded:
-                        if re.match(r'^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$', t):
-                            self.report['findings']['package'] = t
-                            break
-                    for t in decoded:
-                        if re.match(r'^\d+\.\d+(\.\d+)?$', t) and len(t) < 10:
-                            self.report['findings']['version'] = t
-                            break
+                    tree = ET.parse(mp)
+                    root = tree.getroot()
+                    ns = '{http://schemas.android.com/apk/res/android}'
+                    pkg = root.attrib.get('package', '') or ''
+                    ver = root.attrib.get(f'{ns}versionName', '') or ''
+                    if pkg:
+                        self.report['findings']['package'] = pkg
+                    if ver:
+                        self.report['findings']['version'] = ver
                     return
                 except Exception:
-                    continue
+                    # 二进制 XML fallback: 提取字符串
+                    try:
+                        raw = open(mp, 'rb').read()
+                        texts = re.findall(rb'[\x20-\x7e]{4,}', raw)
+                        decoded = [t.decode('ascii', errors='ignore') for t in texts]
+                        for t in decoded:
+                            if re.match(r'^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$', t):
+                                self.report['findings']['package'] = t
+                                break
+                        for t in decoded:
+                            if re.match(r'^\d+\.\d+(\.\d+)?$', t) and len(t) < 10:
+                                self.report['findings']['version'] = t
+                                break
+                        return
+                    except Exception:
+                        continue
 
-        # 2) Manifest 全失败 → 从 sources 目录结构推断包名
+        # 2) Manifest 全失败或非 APK → 从 sources 目录结构推断包名
         if not self.report['findings'].get('package') and os.path.exists(self.sources_dir):
             # 取 sources 下最深的公共前缀目录作为包名
             pkg_candidates = {}
@@ -2118,11 +2149,11 @@ class APKAnalyzer:
     def run(self):
         """执行全部分析流程"""
         start_time = time.perf_counter()
-        self._log(f'[*] 开始分析: {self.apk_path}')
+        self._log(f'[*] 开始分析: {self.apk_path}  (type: {self.file_ext})')
         self._progress(0, '启动')
 
-        # Phase 0: Early packer check before expensive decompile/native analysis.
-        if self.enable_scan:
+        # Phase 0: Early packer check (仅 APK 类文件)
+        if self.enable_scan and self.is_apk_like:
             self.detect_packer()
 
         # Phase 1: JADX decompile (Java)
@@ -2130,19 +2161,21 @@ class APKAnalyzer:
         if not ok:
             self._log('[!] JADX 反编译未完成，但继续后续分析')
 
-        # Phase 2: Smali (optional, via JADX --output-format smali)
-        if self.enable_smali:
+        # Phase 2: Smali (仅 APK 类文件)
+        if self.enable_smali and self.is_apk_like:
             self.run_smali()
 
-        # Phase 3: Extract libs from APK (if JADX didn't)
-        self._extract_libs_from_apk()
+        # Phase 3: Extract libs from APK (仅 APK 类文件)
+        if self.is_apk_like:
+            self._extract_libs_from_apk()
 
         # Phase 3.5: 基础元数据 (包名/版本 — 始终执行)
         self._extract_basic_metadata()
 
-        # Phase 4: Security scan
+        # Phase 4: Security scan (扫描 Manifest 仅 APK; 其余通用)
         if self.enable_scan:
-            self.analyze_manifest()
+            if self.is_apk_like:
+                self.analyze_manifest()
             self.extract_urls()
             self.detect_sdk()
             self.dangerous_apis()
@@ -2150,7 +2183,8 @@ class APKAnalyzer:
 
         # Phase 5: Java 调用图 (Callers/Callees)
         self.build_call_graph()
-        self._smali_fallback()
+        if self.is_apk_like:
+            self._smali_fallback()
 
         # Phase 6: ELF SO 分析 (辅助)
         if self.enable_so:
@@ -2280,12 +2314,22 @@ def run_cli(args):
         if not os.path.isdir(base):
             print(f'[-] --batch 模式需要目录: {base}')
             sys.exit(1)
-        apk_paths = [os.path.join(base, f) for f in sorted(os.listdir(base))
-                     if f.endswith('.apk') and os.path.isfile(os.path.join(base, f))]
+        exts_lower = {e.lower() for e in SUPPORTED_EXTS}
+        apk_paths = [
+            os.path.join(base, f) for f in sorted(os.listdir(base))
+            if os.path.isfile(os.path.join(base, f))
+            and Path(f).suffix.lower() in exts_lower
+        ]
         if not apk_paths:
-            print(f'[-] 目录中无 .apk 文件: {base}')
+            exts_str = ', '.join(sorted(SUPPORTED_EXTS))
+            print(f'[-] 目录中无受支持的文件 ({exts_str}): {base}')
             sys.exit(1)
-        print(f'[*] 批量分析: {len(apk_paths)} 个 APK')
+        ext_counts = {}
+        for p in apk_paths:
+            e = Path(p).suffix.lower()
+            ext_counts[e] = ext_counts.get(e, 0) + 1
+        ext_summary = ', '.join(f'{k}={v}' for k, v in sorted(ext_counts.items()))
+        print(f'[*] 批量分析: {len(apk_paths)} 个文件 ({ext_summary})')
     else:
         apk_paths = [args.apk]
 
@@ -2345,7 +2389,7 @@ def run_gui():
     LANG = {
         "zh": {
             "title":"JADX AI Analyzer","ready":"就绪","running":"运行中...",
-            "input":"输入设置","apk":"APK 文件:","jadx":"JADX 路径:",
+            "input":"输入设置","apk":"Java/Android 文件:","jadx":"JADX 路径:",
             "browse":"浏览","change":"更改",
             "options":"分析选项","cb_so":"SO 调用链分析",
             "cb_scan":"安全风险合规检查","cb_smali":"导出 Smali",
@@ -2353,12 +2397,12 @@ def run_gui():
             "result":"结果概览","high":"高风险:","med":"中风险:","low":"信息:",
             "so":"SO 分析:","export":"输出目录:",
             "log":"运行日志","lang":"语言:","theme":"主题:",
-            "done":"分析全部完成！","fail":"分析失败","sel_apk":"请先选择 APK 文件",
-            "apk_missing":"APK 文件不存在","jadx_not_found":"未找到 JADX，请手动指定",
+            "done":"分析全部完成！","fail":"分析失败","sel_apk":"请先选择文件",
+            "apk_missing":"文件不存在","jadx_not_found":"未找到 JADX，请手动指定",
         },
         "en": {
             "title":"JADX AI Analyzer","ready":"Ready","running":"Running...",
-            "input":"Input","apk":"APK File:","jadx":"JADX Path:",
+            "input":"Input","apk":"File (APK/JAR/AAR/DEX/CLASS):","jadx":"JADX Path:",
             "browse":"Browse","change":"Change",
             "options":"Options","cb_so":"SO Call Chain Analysis",
             "cb_scan":"Security Risk Scan","cb_smali":"Export Smali",
@@ -2366,8 +2410,8 @@ def run_gui():
             "result":"Results","high":"High Risk:","med":"Medium Risk:","low":"Info:",
             "so":"SO Analysis:","export":"Output:",
             "log":"Log","lang":"Language:","theme":"Theme:",
-            "done":"Analysis complete!","fail":"Analysis failed","sel_apk":"Select an APK first",
-            "apk_missing":"APK file not found","jadx_not_found":"JADX not found, please specify manually",
+            "done":"Analysis complete!","fail":"Analysis failed","sel_apk":"Select a file first",
+            "apk_missing":"File not found","jadx_not_found":"JADX not found, please specify manually",
         },
     }
 
@@ -2580,11 +2624,26 @@ def run_gui():
 
         def _browse_apk(self):
             if self.batch_var.get():
-                d = filedialog.askdirectory(title="选择 APK 目录")
+                d = filedialog.askdirectory(title="选择 Java/Android 文件目录")
                 if d:
                     self.apk_var.set(d)
             else:
-                p = filedialog.askopenfilename(title="", filetypes=[("APK","*.apk"),("All","*.*")])
+                exts_joined = ';'.join(f'*{e}' for e in sorted(SUPPORTED_EXTS))
+                p = filedialog.askopenfilename(
+                    title="",
+                    filetypes=[
+                        ("Java/Android files", exts_joined),
+                        ("APK", "*.apk"),
+                        ("XAPK", "*.xapk"),
+                        ("JAR", "*.jar"),
+                        ("AAR", "*.aar"),
+                        ("DEX", "*.dex"),
+                        ("CLASS", "*.class"),
+                        ("SMALI", "*.smali"),
+                        ("ZIP", "*.zip"),
+                        ("All", "*.*"),
+                    ],
+                )
                 if p:
                     self.apk_var.set(p)
 
@@ -2638,15 +2697,21 @@ def run_gui():
                 messagebox.showwarning("", self.l["sel_apk"])
                 return
 
+            apk_paths = []
             is_batch = self.batch_var.get()
             if is_batch:
                 if not os.path.isdir(apk):
                     messagebox.showerror("", f'批量模式需要目录: {apk}')
                     return
-                apk_paths = sorted([os.path.join(apk, f) for f in os.listdir(apk)
-                                    if f.endswith('.apk') and os.path.isfile(os.path.join(apk, f))])
+                exts_lower = {e.lower() for e in SUPPORTED_EXTS}
+                apk_paths = sorted([
+                    os.path.join(apk, f) for f in os.listdir(apk)
+                    if os.path.isfile(os.path.join(apk, f))
+                    and Path(f).suffix.lower() in exts_lower
+                ])
                 if not apk_paths:
-                    messagebox.showerror("", f'目录中无 .apk 文件: {apk}')
+                    exts_str = ', '.join(sorted(SUPPORTED_EXTS))
+                    messagebox.showerror("", f'目录中无支持的文件 ({exts_str}): {apk}')
                     return
             else:
                 if not os.path.exists(apk):
@@ -2753,27 +2818,29 @@ def main():
     else:
         # 有参数 → CLI
         jadx_example = './bin/jadx.bat' if platform.system() == 'Windows' else './bin/jadx'
+        exts_help = ', '.join(sorted(SUPPORTED_EXTS))
         parser = argparse.ArgumentParser(
-            description='JADX AI Analyzer — APK 逆向辅助工具',
+            description='JADX AI Analyzer — Java/Android 逆向辅助工具',
             formatter_class=argparse.RawDescriptionHelpFormatter,
             epilog=textwrap.dedent(f'''\
                 示例:
-                  %(prog)s target.apk                    # CLI 模式 (默认全量分析)
+                  %(prog)s target.apk                    # CLI 模式 (支持 {exts_help})
                   %(prog)s target.apk --no-scan           # 仅逆向导出，不做安全扫描
-                  %(prog)s apk/ --batch                   # 批量分析目录下所有 APK
-                  %(prog)s target.apk --jadx {jadx_example} --no-so  # 指定 JADX，跳过 SO
+                  %(prog)s apk/ --batch                   # 批量分析目录下所有文件
+                  %(prog)s target.jar --jadx {jadx_example} --no-so  # 指定 JADX，跳过 SO
                   %(prog)s                               # 启动 GUI
             '''),
         )
-        parser.add_argument('apk', nargs='?', help='APK 文件路径 (或 --batch 目录)')
+        parser.add_argument('apk', nargs='?',
+                            help=f'Java/Android 文件路径 — 支持 {exts_help} (或 --batch 目录)')
         parser.add_argument('-o', '--output', default='export_for_ai',
                             help='输出目录 (默认: export_for_ai)')
         parser.add_argument('--jadx', default=None,
                             help='指定 JADX 可执行文件路径')
         parser.add_argument('--batch', action='store_true',
-                            help='批量模式: apk 为目录, 分析所有 .apk 文件')
+                            help='批量模式: 目录, 分析所有 .apk/.xapk/.jar/.aar/.dex/.class/.zip/.smali 文件')
         parser.add_argument('--no-smali', action='store_true',
-                            help='跳过 Smali 导出')
+                            help='跳过 Smali 导出 (仅 APK 有效)')
         parser.add_argument('--no-scan', action='store_true',
                             help='跳过安全扫描，只做逆向导出')
         parser.add_argument('--no-so', action='store_true',
