@@ -93,7 +93,6 @@ class ELFParser:
 
         self._is_64 = data[4] == 2
         self._endian = '<' if data[5] == 1 else '>'
-        self._raw = data
 
         try:
             if self._is_64:
@@ -102,6 +101,8 @@ class ELFParser:
                 self._parse_32(data, self._endian)
         except Exception:
             pass
+        # 解析完成后释放原始字节流引用 (data 出作用域后由 GC 回收)
+        self._raw = b''
 
     def _parse_32(self, data, e):
         e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = \
@@ -308,17 +309,38 @@ class SOAnalysis:
         self.unanalyzable = [n for n in self.imports
                               if any(kw in n.lower() for kw in unanalyzable_keywords)]
 
-        # 5. strings 提取内嵌 URL/IP
+        # 5. strings 提取内嵌 URL/IP (流式，不缓存全部输出)
+        url_pat = re.compile(r'https?://[^\x00-\x1f\x7f\s"\'<>]{4,}')
+        ip_pat = re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\b')
+        urls_set = set()
+        ips_set = set()
         try:
-            r = subprocess.run(['strings', self.path], capture_output=True, text=True, timeout=30)
-            text = r.stdout
-            self.embedded_urls = list(set(re.findall(r'https?://[^\x00-\x1f\x7f\s"\'<>]{4,}', text)))
-            self.embedded_ips = list(set(re.findall(r'\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?\b', text)))
+            proc = subprocess.Popen(
+                ['strings', self.path],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+            )
+            try:
+                for line in proc.stdout:
+                    for u in url_pat.findall(line):
+                        urls_set.add(u)
+                    for ip in ip_pat.findall(line):
+                        ips_set.add(ip)
+                proc.wait(timeout=30)
+            finally:
+                if proc.stdout:
+                    proc.stdout.close()
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            self.embedded_urls = list(urls_set)
             # Filter out obviously non-IP matches
-            self.embedded_ips = [ip for ip in self.embedded_ips
+            self.embedded_ips = [ip for ip in ips_set
                                  if all(int(o) <= 255 for o in ip.split(':')[0].split('.'))]
         except Exception:
-            pass
+            self.embedded_urls = []
+            self.embedded_ips = []
 
 
     def _build_jni_detail(self, name):
@@ -512,7 +534,7 @@ class APKAnalyzer:
         }
         self.so_analyses = []
         self.call_graph = {'methods': [], 'callers': {}, 'callees': {}, 'native_methods': [], 'total_calls': 0, 'loaded_libs': []}
-        self._source_cache = None  # search_sources 缓存
+        self._java_file_count = 0  # build_call_graph 累计
         # 黑名单: 这些包下的方法不导出 (对逆向无帮助)
         self._pkg_blacklist = [
             'android.', 'androidx.', 'dalvik.', 'com.android.',
@@ -625,27 +647,43 @@ class APKAnalyzer:
         self._log('[*] 开始反编译 (约 1-5 分钟)...')
         self._progress(10, '反编译中')
 
+        # 流式读取 stdout: 仅保留关键行，不缓存全部输出
+        has_jadx_errors = False
+        total = 0
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding='utf-8', errors='replace', bufsize=1,
+            )
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip('\n')
+                    if not line:
+                        continue
+                    low = line.lower()
+                    if 'finished with errors' in low:
+                        has_jadx_errors = True
+                        continue
+                    if 'progress' in low or 'ERROR' in line:
+                        self._log(f'  {line.strip()}')
+                    m = re.search(r'(\d+)\s+of\s+(\d+)', line)
+                    if m:
+                        total = int(m.group(2))
+            finally:
+                proc.stdout.close()
+                rc = proc.wait(timeout=600)
         except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
             self._log('[-] 反编译超时 (10分钟)')
             return False
+        except FileNotFoundError as e:
+            self._log(f'[-] JADX 启动失败: {e}')
+            return False
 
-        # Show progress from jadx output (忽略 "finished with errors" — 部分类无法反编译是正常现象)
-        has_jadx_errors = False
-        if result.stdout:
-            for line in result.stdout.splitlines():
-                if 'finished with errors' in line.lower():
-                    has_jadx_errors = True
-                    continue
-                if 'progress' in line.lower() or 'ERROR' in line:
-                    self._log(f'  {line.strip()}')
         # JADX 不会输出 100%，补一条
-        total = 0
-        for line in result.stdout.splitlines() if result.stdout else []:
-            m = re.search(r'(\d+)\s+of\s+(\d+)', line)
-            if m:
-                total = int(m.group(2))
         if total:
             self._log(f'  INFO  - progress: {total} of {total} (100%)')
 
@@ -726,25 +764,42 @@ class APKAnalyzer:
         smali_dir = os.path.join(self.export_dir, 'smali')
         apk_abs = os.path.abspath(self.apk_path)
 
+        def _run_apktool(target_path, timeout=300):
+            """流式跑 apktool，仅保留尾部少量 stderr 行，不缓存全部输出"""
+            from collections import deque
+            last_lines = deque(maxlen=8)
+            try:
+                proc = subprocess.Popen(
+                    apktool_cmd + ['d', '-f', '-o', smali_dir, target_path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, encoding='utf-8', errors='replace',
+                )
+            except FileNotFoundError as e:
+                return -1, f'apktool 启动失败: {e}'
+            try:
+                for line in proc.stderr:
+                    last_lines.append(line.rstrip('\n'))
+                rc = proc.wait(timeout=timeout)
+                return rc, '\n'.join(last_lines)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return -1, 'Smali 超时'
+            finally:
+                if proc.stderr:
+                    proc.stderr.close()
+
         # 尝试原始路径直接跑
         last_err = ''
         for attempt_path in [apk_abs, os.path.normpath(self.apk_path), str(Path(self.apk_path).resolve())]:
-            try:
-                result = subprocess.run(
-                    apktool_cmd + ['d', '-f', '-o', smali_dir, attempt_path],
-                    capture_output=True, text=True, timeout=300
-                )
-                if result.returncode == 0:
-                    smali_files = sum(1 for _, _, fs in os.walk(smali_dir) for f in fs if f.endswith('.smali'))
-                    if smali_files:
-                        self._log(f'[+] Smali 完成: {smali_files} 个文件')
-                        return True
-                last_err = (result.stderr or result.stdout or '')[:300]
-            except subprocess.TimeoutExpired:
-                self._log('[-] Smali 超时')
-                return False
-            except Exception as e:
-                last_err = str(e)[:200]
+            rc, last_err = _run_apktool(attempt_path)
+            if rc == 0:
+                smali_files = sum(1 for _, _, fs in os.walk(smali_dir) for f in fs if f.endswith('.smali'))
+                if smali_files:
+                    self._log(f'[+] Smali 完成: {smali_files} 个文件')
+                    return True
 
         if last_err:
             self._log(f'  [-] apktool 错误: {last_err.split(chr(10))[0]}')
@@ -761,20 +816,16 @@ class APKAnalyzer:
                         data = zin.read(item.filename)
                         zout.writestr(item, data)
             self._log(f'  [*] 重新打包: {repacked_path}')
-            result = subprocess.run(
-                apktool_cmd + ['d', '-f', '-o', smali_dir, repacked_path],
-                capture_output=True, text=True, timeout=300
-            )
-            if result.returncode != 0:
-                err = (result.stderr or result.stdout or '')[:500]
+            rc, last_err = _run_apktool(repacked_path)
+            if rc != 0:
                 self._log(f'  [-] apktool 重打包后仍失败:')
-                for line in err.splitlines()[:8]:
+                for line in last_err.splitlines()[:8]:
                     self._log(f'    {line.strip()}')
             try:
                 os.unlink(repacked_path)
             except Exception:
                 pass
-            if result.returncode == 0:
+            if rc == 0:
                 smali_files = sum(1 for _, _, fs in os.walk(smali_dir) for f in fs if f.endswith('.smali'))
                 if smali_files:
                     self._log(f'[+] Smali 完成 (重新打包): {smali_files} 个文件')
@@ -954,43 +1005,55 @@ class APKAnalyzer:
     # ── 源码搜索 ───────────────────────────
 
     def search_sources(self, pattern, file_exts=('.java', '.kt', '.xml'), max_size=10*1024*1024):
-        """在反编译源码中正则搜索 (带缓存: 文件只读一次)"""
+        """在反编译源码中流式正则搜索 (不缓存，逐行扫描后立即释放)"""
         matches = []
         search_dir = self.sources_dir
         if not os.path.exists(search_dir):
             return matches
 
-        # 缓存: build_call_graph 可能已填过 .java, 这里只补缺的扩展名
-        if self._source_cache is None:
-            self._source_cache = {}
-        cached_exts = set()
-        for fp in self._source_cache:
-            _, ext = os.path.splitext(fp)
-            cached_exts.add(ext.lower())
-        need_exts = [e for e in file_exts if e.lower() not in cached_exts]
-        if need_exts:
-            for root, _, files in os.walk(search_dir):
-                for f in files:
-                    if not f.endswith(tuple(need_exts)):
-                        continue
-                    fpath = os.path.join(root, f)
+        if isinstance(pattern, str):
+            pattern = re.compile(pattern, re.IGNORECASE)
+
+        for root, _, files in os.walk(search_dir):
+            for f in files:
+                if not f.endswith(file_exts):
+                    continue
+                fpath = os.path.join(root, f)
+                try:
                     if os.path.getsize(fpath) > max_size:
                         continue
-                    if fpath in self._source_cache:
-                        continue
-                    try:
-                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
-                            self._source_cache[fpath] = fh.readlines()
-                    except Exception:
-                        self._source_cache[fpath] = []
-
-        for fpath, lines in self._source_cache.items():
-            if not fpath.endswith(file_exts):
-                continue
-            for lineno, line in enumerate(lines, 1):
-                if re.search(pattern, line, re.IGNORECASE):
-                    matches.append(f'{fpath}:{lineno}: {line.strip()}')
+                except OSError:
+                    continue
+                try:
+                    with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
+                        for lineno, line in enumerate(fh, 1):
+                            if pattern.search(line):
+                                matches.append(f'{fpath}:{lineno}: {line.strip()}')
+                except Exception:
+                    continue
         return matches
+
+    def _iter_source_lines(self, file_exts=('.java', '.kt', '.xml'), max_size=10*1024*1024):
+        """流式遍历源码行 (生成器，绝不缓存) — yield (fpath, lineno, line)"""
+        search_dir = self.sources_dir
+        if not os.path.exists(search_dir):
+            return
+        for root, _, files in os.walk(search_dir):
+            for f in files:
+                if not f.endswith(file_exts):
+                    continue
+                fpath = os.path.join(root, f)
+                try:
+                    if os.path.getsize(fpath) > max_size:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
+                        for lineno, line in enumerate(fh, 1):
+                            yield fpath, lineno, line
+                except Exception:
+                    continue
 
     # ── URL 提取 ───────────────────────────
 
@@ -1058,30 +1121,12 @@ class APKAnalyzer:
         all_kw = {kw: cat for cat, kws in sdks.items() for kw in kws}
         combined_pat = re.compile('|'.join(re.escape(kw) for kw in all_kw), re.IGNORECASE)
         found = {}
-        if self._source_cache:
-            for fpath, lines in self._source_cache.items():
-                content = ''.join(lines)
-                for m in combined_pat.finditer(content):
-                    kw = m.group(0).lower()
-                    if kw in all_kw:
-                        found.setdefault(all_kw[kw], set()).add(kw)
-        else:
-            for root, _, files in os.walk(self.sources_dir):
-                for f in files:
-                    if not f.endswith(('.java', '.kt')):
-                        continue
-                    fpath = os.path.join(root, f)
-                    if os.path.getsize(fpath) > 10*1024*1024:
-                        continue
-                    try:
-                        with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
-                            content = fh.read()
-                    except Exception:
-                        continue
-                    for m in combined_pat.finditer(content):
-                        kw = m.group(0).lower()
-                        if kw in all_kw:
-                            found.setdefault(all_kw[kw], set()).add(kw)
+        # 流式扫描: 逐行匹配，不缓存任何源码
+        for fpath, _lineno, line in self._iter_source_lines(('.java', '.kt')):
+            for m in combined_pat.finditer(line):
+                kw = m.group(0).lower()
+                if kw in all_kw:
+                    found.setdefault(all_kw[kw], set()).add(kw)
         for cat, vals in found.items():
             self.report['medium_risks'].append(f'检测到 {cat} SDK: {", ".join(sorted(vals))}')
         self.report['findings']['sdk'] = {k: list(v) for k, v in found.items()}
@@ -1523,9 +1568,10 @@ class APKAnalyzer:
         skipped_blacklist = 0
         lib_pat = re.compile(r'System\.(?:loadLibrary|load)\s*\(\s*"([^"]+)"\s*\)')
         pkg_pat = re.compile(r'^package\s+([\w.]+)\s*;', re.MULTILINE)
-        # 1) 扫描所有 Java 文件，提取方法声明 + loadLibrary (并填充 _source_cache)
-        if self._source_cache is None:
-            self._source_cache = {}
+        cls_head_pat = re.compile(r'(?:public\s+)?(?:class|interface|enum)\s+(\w+)')
+        java_file_count = 0
+        call_pairs = []
+        # 单文件单遍处理: 同一文件内收集方法声明 + 立即扫 body 调用，扫完释放内存
         for root, _, files in os.walk(self.sources_dir):
             for f in files:
                 if not f.endswith('.java'):
@@ -1536,65 +1582,59 @@ class APKAnalyzer:
                         lines = fh.readlines()
                 except Exception:
                     continue
-                self._source_cache[fpath] = lines
-                # 提取包名 (用于黑名单过滤)
-                content_first = ''.join(lines[:10])
-                pkg_m = pkg_pat.search(content_first)
+                java_file_count += 1
+                # 包名 (用于黑名单过滤)
+                head_blob = ''.join(lines[:10])
+                pkg_m = pkg_pat.search(head_blob)
                 pkg = (pkg_m.group(1) + '.') if pkg_m else ''
-                # 此行顺便扫 loadLibrary (避免 export_ai_context 再读一遍)
-                loaded_libs.update(lib_pat.findall(''.join(lines)))
+                # 顺便扫 loadLibrary
+                loaded_libs.update(lib_pat.findall(head_blob))
+                loaded_libs.update(lib_pat.findall(''.join(lines[10:])))
                 rel = os.path.relpath(fpath, self.sources_dir)
-                cm = re.search(r'(?:public\s+)?(?:class|interface|enum)\s+(\w+)', '\n'.join(lines[:20]))
+                cm = cls_head_pat.search('\n'.join(lines[:20]))
                 cls = cm.group(1) if cm else f.replace('.java', '')
                 full_cls = pkg + cls
-                # 黑名单过滤: 跳过系统库
-                if any(full_cls.startswith(bp) for bp in self._pkg_blacklist):
+                # 黑名单过滤: 跳过系统库 (方法仍记录但不扫 body，避免内存堆积)
+                is_blacklisted = any(full_cls.startswith(bp) for bp in self._pkg_blacklist)
+                if is_blacklisted:
                     skipped_blacklist += 1
-                    continue
+                # 收集当前文件所有方法声明
+                file_methods = []
                 for lineno, line in enumerate(lines, 1):
                     m = decl_pat.search(line)
                     if m:
-                        methods.append({
+                        md = {
                             'class': cls, 'method': m.group(2),
                             'return': m.group(1).strip() or 'void',
                             'params': m.group(3), 'file': rel,
                             'line': lineno, 'is_native': 'native' in line,
                             'has_body': m.group(4) == '{',
-                        })
+                        }
+                        methods.append(md)
+                        if not is_blacklisted:
+                            file_methods.append(md)
+                # 同文件内立即扫 body 调用 (call_pairs 单次构造，无重复读)
+                if file_methods:
+                    file_methods.sort(key=lambda x: x['line'])
+                    n_lines = len(lines)
+                    for i, md in enumerate(file_methods):
+                        if not md['has_body']:
+                            continue
+                        start = md['line'] - 1
+                        end = file_methods[i + 1]['line'] - 1 if i + 1 < len(file_methods) else n_lines
+                        for li in range(start, min(end, n_lines)):
+                            line = lines[li]
+                            for cm in call_pat.finditer(line):
+                                name = cm.group(1)
+                                if name not in skip_kw:
+                                    call_pairs.append((f'{md["class"]}.{md["method"]}', name))
+                # lines 离开作用域后自动释放
 
+        self._java_file_count = java_file_count
         native_m = [m for m in methods if m['is_native']]
         self._log(f'  [+] 总计 {len(methods)} 个方法, 其中 {len(native_m)} 个 native (黑名单过滤 {skipped_blacklist} 个)')
 
-        # 2) 构建调用关系 (caller_id -> [callee_name])
-        # caller_id = Class.methodName
-        call_pairs = []
-        # 按文件分组方法，计算 body 范围
-        file_methods = defaultdict(list)
-        for m in methods:
-            file_methods[m['file']].append(m)
-
-        for fname, fmethods in file_methods.items():
-            fpath = os.path.join(self.sources_dir, fname)
-            all_lines = self._source_cache.get(fpath, [])
-            if not all_lines:
-                continue
-            fmethods.sort(key=lambda x: x['line'])
-            for i, md in enumerate(fmethods):
-                if not md['has_body']:
-                    continue
-                start = md['line'] - 1
-                # scope end = next method in same file, or end of file
-                end = fmethods[i + 1]['line'] - 1 if i + 1 < len(fmethods) else len(all_lines)
-                # scan body for calls
-                for li in range(start, min(end, len(all_lines))):
-                    line = all_lines[li]
-                    for cm in call_pat.finditer(line):
-                        name = cm.group(1)
-                        if name not in skip_kw:
-                            caller_id = f'{md["class"]}.{md["method"]}'
-                            call_pairs.append((caller_id, name))
-
-        # 3) 构建正/反向映射
+        # 2) 构建正/反向映射
         callers = defaultdict(list)
         callees = defaultdict(list)
         for caller_id, callee_name in call_pairs:
@@ -1689,7 +1729,7 @@ class APKAnalyzer:
         lines.append('## 2. Source Statistics')
         lines.append('')
         if os.path.exists(self.sources_dir):
-            jc = len(self._source_cache) if self._source_cache is not None else sum(len(files) for _, _, files in os.walk(self.sources_dir))
+            jc = self._java_file_count or sum(1 for _, _, fs in os.walk(self.sources_dir) for f in fs if f.endswith('.java'))
             lines.append(f'- java-files: {jc}')
         if os.path.exists(self.lib_dir):
             sc = len(self.so_analyses) if self.so_analyses else sum(1 for _, _, files in os.walk(self.lib_dir) for f in files if f.endswith('.so'))
@@ -1849,7 +1889,7 @@ class APKAnalyzer:
             pkg_path = self.report['findings'].get('package', '').replace('.', '/')
             if pkg_path and os.path.exists(os.path.join(self.sources_dir, pkg_path)):
                 lines.append(f'- entry: `sources/{pkg_path}/`')
-            total = len(self._source_cache) if self._source_cache is not None else sum(len(files) for _, _, files in os.walk(self.sources_dir))
+            total = self._java_file_count or sum(1 for _, _, fs in os.walk(self.sources_dir) for f in fs if f.endswith('.java'))
             lines.append(f'- files: {total}')
             lines.append('')
 
