@@ -535,14 +535,49 @@ class APKAnalyzer:
         self.so_analyses = []
         self.call_graph = {'methods': [], 'callers': {}, 'callees': {}, 'native_methods': [], 'total_calls': 0, 'loaded_libs': []}
         self._java_file_count = 0  # build_call_graph 累计
-        # 黑名单: 这些包下的方法不导出 (对逆向无帮助)
+        # 黑名单: 这些包下的方法不导出 (对逆向无帮助)，命中即跳过全文读取
+        # 注意: 保留渗透常用库 (okhttp3/retrofit2/glide 等) 不黑名单
         self._pkg_blacklist = [
+            # ── Android / Dalvik / AndroidX
             'android.', 'androidx.', 'dalvik.', 'com.android.',
-            'kotlin.', 'kotlinx.',
-            'java.', 'javax.',
-            'org.jetbrains.', 'org.json.', 'org.xml.', 'org.w3c.', 'org.xmlpull.',
+            # ── JDK 标准库
+            'java.', 'javax.', 'sun.', 'sun.misc.', 'com.sun.', 'jdk.', 'jdk.internal.',
+            # ── Kotlin / KotlinX
+            'kotlin.', 'kotlinx.', 'kotlin.com.',
+            # ── XML / W3C / JSON 等基础
+            'org.json.', 'org.xml.', 'org.w3c.', 'org.xmlpull.', 'org.jsoup.',
+            # ── JUnit
             'junit.', 'org.junit.', 'org.hamcrest.',
+            # ── Apache commons (体积大, 渗透场景几乎不看)
+            'org.apache.', 'org.apache.commons.', 'org.apache.http.', 'org.apache.log4j.',
+            'org.apache.logging.', 'org.apache.maven.', 'org.apache.tools.',
+            # ── Google 系库 (Guava / Gson / Protobuf / Firebase / Material)
             'com.google.android.material.', 'com.google.protobuf.',
+            'com.google.common.', 'com.google.gson.', 'com.google.firebase.',
+            'com.google.android.gms.', 'com.google.android.gms.flags.',
+            'com.google.android.libraries.', 'com.google.zxing.',
+            # ── Jackson / Netty / Slf4j
+            'com.fasterxml.jackson.', 'com.fasterxml.jackson.databind.',
+            'io.netty.', 'org.slf4j.', 'org.apache.logging.log4j.',
+            # ── Square (okhttp/okio/retrofit 母公司内部代码, 但不黑名单 okhttp3/retrofit2 本身)
+            'com.squareup.', 'com.squareup.pollexor.', 'com.squareup.moshi.',
+            # ── React / EventBus / GreenRobot
+            'io.reactivex.', 'io.reactivex.rxjava3.', 'io.reactivex.functions.',
+            'org.greenrobot.', 'org.greenrobot.eventbus.', 'org.greenrobot.greendao.',
+            # ── Glide / Picasso (图像库内部实现, 渗透看外层调用足够)
+            'com.bumptech.', 'com.bumptech.glide.', 'com.squareup.picasso.',
+            # ── Facebook / Bolts
+            'com.facebook.', 'bolts.',
+            # ── Sentry / Bugly / Crashlytics (上报 SDK 内部)
+            'io.sentry.', 'com.tencent.bugly.', 'crashlytics.',
+            # ── Flutter / Cordova 引擎
+            'io.flutter.', 'io.flutter.plugins.', 'org.apache.cordova.',
+            # ── ObjectBox / Realm (DB 驱动内部)
+            'io.objectbox.', 'io.realm.',
+            # ── Eclipse / Mozilla
+            'org.eclipse.', 'org.mozilla.',
+            # ── ASM / Bytecode 库
+            'org.objectweb.asm.', 'org.ow2.asm.',
         ]
 
         self._progress(0, '初始化')
@@ -632,12 +667,20 @@ class APKAnalyzer:
             return False
 
         # Build command
+        # 注: 去掉 --deobf 和 --show-bad-code (默认 JADX CLI 不开这两个，
+        #   --deobf 启用 deobfuscator 重命名混淆名 → 大型 APK 拖慢 2-3x，
+        #   --show-bad-code 即使反编译失败也输出代码 → 拖慢且代码质量差)
+        # 加 --no-replace-consts 跳过常量替换加速；threads 自适应 CPU 核数
+        try:
+            cpu_count = os.cpu_count() or 4
+        except Exception:
+            cpu_count = 4
+        threads_count = max(min(cpu_count, 8), 2)
         cmd = [
             self.jadx_cmd,
             '-d', self.export_dir,
-            '--show-bad-code',
-            '--deobf',
-            '--threads-count', '8',
+            '--no-replace-consts',
+            '--threads-count', str(threads_count),
             self.apk_path,
         ]
         use_shell = platform.system() == 'Windows' and self.jadx_cmd.endswith('.bat')
@@ -1617,7 +1660,7 @@ class APKAnalyzer:
         callers = defaultdict(set)
         callees = defaultdict(set)
         MAX_SOURCE_BYTES = 5 * 1024 * 1024  # 单文件 >5MB 跳过 body 扫描，避免巨型生成类爆内存
-        # 单文件单遍处理: 同一文件内收集方法声明 + 立即扫 body 调用，扫完释放内存
+        # 单文件单遍处理: 黑名单文件只读头部判定后跳过全文，非黑名单才扫全文
         for root, _, files in os.walk(self.sources_dir):
             for f in files:
                 if not f.endswith('.java'):
@@ -1627,30 +1670,39 @@ class APKAnalyzer:
                     fsize = os.path.getsize(fpath)
                 except OSError:
                     continue
+                # 先读前 30 行做 package 判定 (避免读大文件全文)
                 try:
                     with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
-                        lines = fh.readlines()
+                        head_lines = [fh.readline() for _ in range(30)]
                 except Exception:
                     continue
                 java_file_count += 1
-                # 包名 (用于黑名单过滤)
-                head_blob = ''.join(lines[:10])
+                head_blob = ''.join(head_lines)
                 pkg_m = pkg_pat.search(head_blob)
                 pkg = (pkg_m.group(1) + '.') if pkg_m else ''
+                # 黑名单判定: 命中即跳过全文读取 (大头 android/java/kotlin 等直接跳过)
+                full_cls_prefix = pkg
+                is_blacklisted = any(full_cls_prefix.startswith(bp) for bp in self._pkg_blacklist)
+                if is_blacklisted:
+                    skipped_blacklist += 1
+                    # 黑名单文件仍扫前 30 行的 loadLibrary (用于 native 检测)，不读全文
+                    loaded_libs.update(lib_pat.findall(head_blob))
+                    continue
+                # 非黑名单: 读取全文
+                try:
+                    with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
+                        lines = head_lines + fh.readlines()
+                except Exception:
+                    continue
                 # 顺便扫 loadLibrary (仅在合理大小时扫全文，否则跳过尾部)
                 loaded_libs.update(lib_pat.findall(head_blob))
                 if fsize <= MAX_SOURCE_BYTES:
-                    loaded_libs.update(lib_pat.findall(''.join(lines[10:])))
+                    loaded_libs.update(lib_pat.findall(''.join(lines[30:])))
                 rel = os.path.relpath(fpath, self.sources_dir)
                 cm = cls_head_pat.search('\n'.join(lines[:20]))
                 cls = cm.group(1) if cm else f.replace('.java', '')
-                full_cls = pkg + cls
-                # 黑名单过滤: 跳过系统库 (方法仍记录但不扫 body，避免内存堆积)
-                is_blacklisted = any(full_cls.startswith(bp) for bp in self._pkg_blacklist)
-                if is_blacklisted:
-                    skipped_blacklist += 1
                 # 巨型文件只记录方法声明不扫 body (例如 R.java、自动生成代码)
-                skip_body = is_blacklisted or fsize > MAX_SOURCE_BYTES
+                skip_body = fsize > MAX_SOURCE_BYTES
                 # 收集当前文件所有方法声明
                 file_methods = []
                 for lineno, line in enumerate(lines, 1):
