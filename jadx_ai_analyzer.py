@@ -650,10 +650,40 @@ class APKAnalyzer:
         # 流式读取 stdout: 仅保留关键行，不缓存全部输出
         has_jadx_errors = False
         total = 0
+        # 限制 JADX JVM 堆上限，避免大 APK 反编译时 JVM 自身吃满物理内存
+        # jadx.bat 会读 JAVA_OPTS 并拼到 java 命令行；-Xmx 是硬上限，会覆盖 MaxRAMPercentage
+        total_ram = 0
+        try:
+            total_ram = os.sysconf('SC_PAGE_COUNT') * os.sysconf('SC_PAGE_SIZE')
+        except (ValueError, OSError, AttributeError):
+            total_ram = 0
+        if not total_ram and sys.platform.startswith('win'):
+            try:
+                import ctypes
+                class MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                                ('ullTotalPhys', ctypes.c_ulonglong), ('ullAvailPhys', ctypes.c_ulonglong),
+                                ('ullTotalPageFile', ctypes.c_ulonglong), ('ullAvailPageFile', ctypes.c_ulonglong),
+                                ('ullTotalVirtual', ctypes.c_ulonglong), ('ullAvailVirtual', ctypes.c_ulonglong),
+                                ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+                m = MEMORYSTATUSEX()
+                m.dwLength = ctypes.sizeof(m)
+                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+                total_ram = m.ullTotalPhys
+            except Exception:
+                total_ram = 0
+        # 目标: JVM 堆最多用物理内存的 50% 或 4GB 取小者，留一半给 Python/系统
+        jadx_env = None
+        if total_ram:
+            xmx_bytes = min(total_ram // 2, 4 * 1024 * 1024 * 1024)
+            xmx_mb = max(xmx_bytes // (1024 * 1024), 1024)
+            jadx_env = os.environ.copy()
+            jadx_env['JAVA_OPTS'] = f'-Xmx{xmx_mb}M -Xms512M'
         try:
             proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace', bufsize=1,
+                env=jadx_env,
             )
             try:
                 for line in proc.stdout:
@@ -1171,9 +1201,15 @@ class APKAnalyzer:
 
         try:
             with zipfile.ZipFile(self.apk_path) as zf:
-                entries = [info.filename.replace('\\', '/') for info in zf.infolist()]
-                entry_set = set(entries)
-                dex_names = [info.filename for info in zf.infolist() if info.filename.endswith('.dex')]
+                # 单遍扫: entry_set 用于 sopath 精确查，dex_names 单独留
+                # 不再保留 entries list，迭代时直接用 infolist()
+                entry_set = set()
+                dex_names = []
+                for info in zf.infolist():
+                    name = info.filename.replace('\\', '/')
+                    entry_set.add(name)
+                    if name.endswith('.dex'):
+                        dex_names.append(info.filename)
         except Exception as e:
             self._log(f'  [-] Packer scan failed: {e}')
             self.report['findings']['packer'] = []
@@ -1182,36 +1218,42 @@ class APKAnalyzer:
         matches = []
         compiled = {}
         jclass_rules = []
+        # 预收集所有 soname/other/regex 签名，避免对 entry_set 多次外层迭代
+        all_soname = []   # (vendor, sig_lower, sig)
+        all_other = []    # (vendor, sig_lower, sig)
+        all_regex = []    # (vendor, compiled_re, pattern)
         for vendor, rule in PACKER_RULES.items():
             for sig in rule.get('sopath', []):
                 if sig in entry_set:
                     matches.append({'vendor': vendor, 'type': 'sopath', 'signature': sig, 'file': sig})
-
             for sig in rule.get('soname', []):
-                sig_lower = sig.lower()
-                for entry in entries:
-                    if sig_lower in os.path.basename(entry).lower():
-                        matches.append({'vendor': vendor, 'type': 'soname', 'signature': sig, 'file': entry})
-
+                all_soname.append((vendor, sig.lower(), sig))
             for sig in rule.get('other', []):
-                sig_lower = sig.lower()
-                for entry in entries:
-                    if sig_lower in entry.lower():
-                        matches.append({'vendor': vendor, 'type': 'asset', 'signature': sig, 'file': entry})
-
+                all_other.append((vendor, sig.lower(), sig))
             for pattern in rule.get('soregex', []):
                 try:
                     cre = compiled.setdefault(pattern, re.compile(pattern, re.I))
+                    all_regex.append((vendor, cre, pattern))
                 except re.error:
                     continue
-                for entry in entries:
-                    if cre.search(entry):
-                        matches.append({'vendor': vendor, 'type': 'regex', 'signature': pattern, 'file': entry})
-
             for sig in rule.get('jclass', []):
                 sig_bytes = sig.encode('utf-8', errors='ignore') if sig else b''
                 if sig_bytes:
                     jclass_rules.append((vendor, sig, sig_bytes))
+
+        # 单遍遍历所有 entry，匹配 soname/other/regex (避免 entries list + entry_set 双份)
+        for entry in entry_set:
+            base_lower = os.path.basename(entry).lower()
+            entry_lower = entry.lower()
+            for vendor, sig_lower, sig in all_soname:
+                if sig_lower in base_lower:
+                    matches.append({'vendor': vendor, 'type': 'soname', 'signature': sig, 'file': entry})
+            for vendor, sig_lower, sig in all_other:
+                if sig_lower in entry_lower:
+                    matches.append({'vendor': vendor, 'type': 'asset', 'signature': sig, 'file': entry})
+            for vendor, cre, pattern in all_regex:
+                if cre.search(entry):
+                    matches.append({'vendor': vendor, 'type': 'regex', 'signature': pattern, 'file': entry})
 
         if jclass_rules and dex_names:
             try:
@@ -1570,13 +1612,21 @@ class APKAnalyzer:
         pkg_pat = re.compile(r'^package\s+([\w.]+)\s*;', re.MULTILINE)
         cls_head_pat = re.compile(r'(?:public\s+)?(?:class|interface|enum)\s+(\w+)')
         java_file_count = 0
-        call_pairs = []
+        total_call_pairs = 0
+        # 流式构造正/反向映射 (set 直接去重，不再走 call_pairs 中间 list)
+        callers = defaultdict(set)
+        callees = defaultdict(set)
+        MAX_SOURCE_BYTES = 5 * 1024 * 1024  # 单文件 >5MB 跳过 body 扫描，避免巨型生成类爆内存
         # 单文件单遍处理: 同一文件内收集方法声明 + 立即扫 body 调用，扫完释放内存
         for root, _, files in os.walk(self.sources_dir):
             for f in files:
                 if not f.endswith('.java'):
                     continue
                 fpath = os.path.join(root, f)
+                try:
+                    fsize = os.path.getsize(fpath)
+                except OSError:
+                    continue
                 try:
                     with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
                         lines = fh.readlines()
@@ -1587,9 +1637,10 @@ class APKAnalyzer:
                 head_blob = ''.join(lines[:10])
                 pkg_m = pkg_pat.search(head_blob)
                 pkg = (pkg_m.group(1) + '.') if pkg_m else ''
-                # 顺便扫 loadLibrary
+                # 顺便扫 loadLibrary (仅在合理大小时扫全文，否则跳过尾部)
                 loaded_libs.update(lib_pat.findall(head_blob))
-                loaded_libs.update(lib_pat.findall(''.join(lines[10:])))
+                if fsize <= MAX_SOURCE_BYTES:
+                    loaded_libs.update(lib_pat.findall(''.join(lines[10:])))
                 rel = os.path.relpath(fpath, self.sources_dir)
                 cm = cls_head_pat.search('\n'.join(lines[:20]))
                 cls = cm.group(1) if cm else f.replace('.java', '')
@@ -1598,6 +1649,8 @@ class APKAnalyzer:
                 is_blacklisted = any(full_cls.startswith(bp) for bp in self._pkg_blacklist)
                 if is_blacklisted:
                     skipped_blacklist += 1
+                # 巨型文件只记录方法声明不扫 body (例如 R.java、自动生成代码)
+                skip_body = is_blacklisted or fsize > MAX_SOURCE_BYTES
                 # 收集当前文件所有方法声明
                 file_methods = []
                 for lineno, line in enumerate(lines, 1):
@@ -1611,9 +1664,9 @@ class APKAnalyzer:
                             'has_body': m.group(4) == '{',
                         }
                         methods.append(md)
-                        if not is_blacklisted:
+                        if not skip_body:
                             file_methods.append(md)
-                # 同文件内立即扫 body 调用 (call_pairs 单次构造，无重复读)
+                # 同文件内立即扫 body 调用，直接累积到 callers/callees set (无中间 list)
                 if file_methods:
                     file_methods.sort(key=lambda x: x['line'])
                     n_lines = len(lines)
@@ -1622,42 +1675,37 @@ class APKAnalyzer:
                             continue
                         start = md['line'] - 1
                         end = file_methods[i + 1]['line'] - 1 if i + 1 < len(file_methods) else n_lines
+                        caller_id = f'{md["class"]}.{md["method"]}'
+                        callees_set = callees[caller_id]
                         for li in range(start, min(end, n_lines)):
-                            line = lines[li]
-                            for cm in call_pat.finditer(line):
+                            for cm in call_pat.finditer(lines[li]):
                                 name = cm.group(1)
                                 if name not in skip_kw:
-                                    call_pairs.append((f'{md["class"]}.{md["method"]}', name))
+                                    if name not in callees_set:
+                                        callees_set.add(name)
+                                        callers[name].add(caller_id)
+                                        total_call_pairs += 1
                 # lines 离开作用域后自动释放
 
         self._java_file_count = java_file_count
         native_m = [m for m in methods if m['is_native']]
         self._log(f'  [+] 总计 {len(methods)} 个方法, 其中 {len(native_m)} 个 native (黑名单过滤 {skipped_blacklist} 个)')
 
-        # 2) 构建正/反向映射
-        callers = defaultdict(list)
-        callees = defaultdict(list)
-        for caller_id, callee_name in call_pairs:
-            callees[caller_id].append(callee_name)
-            callers[callee_name].append(caller_id)
-
-        # 去重
-        for k in callees:
-            callees[k] = list(set(callees[k]))
-        for k in callers:
-            callers[k] = list(set(callers[k]))
+        # 3) set → list (一次性转换，无中间双倍 list)
+        callers = {k: list(v) for k, v in callers.items()}
+        callees = {k: list(v) for k, v in callees.items()}
 
         self.call_graph = {
             'methods': methods,
             'native_methods': native_m,
-            'callers': dict(callers),
-            'callees': dict(callees),
-            'total_calls': len(set(call_pairs)),
+            'callers': callers,
+            'callees': callees,
+            'total_calls': total_call_pairs,
             'loaded_libs': list(loaded_libs),
         }
-        self._log(f'  [+] 调用关系: {len(set(call_pairs))} 对')
+        self._log(f'  [+] 调用关系: {total_call_pairs} 对')
         if native_m:
-            self.report['medium_risks'].append(f'Native 函数: {len(native_m)} 个声明, {len(set(call_pairs))} 处调用')
+            self.report['medium_risks'].append(f'Native 函数: {len(native_m)} 个声明, {total_call_pairs} 处调用')
 
     # ── 硬编码密钥检测 ─────────────────────
 
@@ -2157,30 +2205,30 @@ class APKAnalyzer:
             # 文件名过长时用 hash
             if len(os.path.basename(fpath)) > 200:
                 fpath = os.path.join(methods_dir, f'{hash(cls)}.jsonl')
-            cls_lines = []
-            for m in cls_methods:
-                mname = m['method']
-                is_native = m.get('is_native', False)
-                obj = {
-                    'm': mname,
-                    'f': f'{m["file"]}:{m.get("line","?")}',
-                    't': 'n' if is_native else 'd',
-                }
-                callers = callers_map.get(mname, [])
-                callees = callees_map.get(f'{cls}.{mname}', [])
-                callees_known = [c for c in callees if c in known]
-                if callers:
-                    obj['ca'] = callers[:40]
-                if callees_known:
-                    obj['ce'] = callees_known[:40]
-                cls_lines.append(json.dumps(obj, ensure_ascii=False))
+            # 逐行写入，不累积 cls_lines 到内存
             try:
                 with open(fpath, 'w', encoding='utf-8') as f:
-                    f.write('\n'.join(cls_lines) + '\n')
-                files_written += 1
-                total_lines += len(cls_lines)
+                    for idx, m in enumerate(cls_methods):
+                        mname = m['method']
+                        is_native = m.get('is_native', False)
+                        obj = {
+                            'm': mname,
+                            'f': f'{m["file"]}:{m.get("line","?")}',
+                            't': 'n' if is_native else 'd',
+                        }
+                        callers = callers_map.get(mname, [])
+                        callees = callees_map.get(f'{cls}.{mname}', [])
+                        callees_known = [c for c in callees if c in known]
+                        if callers:
+                            obj['ca'] = callers[:40]
+                        if callees_known:
+                            obj['ce'] = callees_known[:40]
+                        f.write(json.dumps(obj, ensure_ascii=False))
+                        f.write('\n')
+                        total_lines += 1
             except OSError:
                 continue
+            files_written += 1
 
         self._log(f'  [+] methods/  ({files_written} 个文件, {total_lines} 个方法)')
 
