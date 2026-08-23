@@ -496,7 +496,7 @@ class APKAnalyzer:
     def __init__(self, apk_path, output_dir=None, jadx_path=None,
                  enable_smali=False, enable_scan=True, enable_so=True,
                  progress_callback=None, log_callback=None,
-                 packer_confirm_callback=None):
+                 packer_confirm_callback=None, package_select_callback=None):
         self.apk_path = apk_path
         if not os.path.exists(apk_path):
             raise FileNotFoundError(f'文件不存在: {apk_path}')
@@ -524,6 +524,8 @@ class APKAnalyzer:
         self.progress_callback = progress_callback
         self.log_callback = log_callback
         self.packer_confirm_callback = packer_confirm_callback
+        self.package_select_callback = package_select_callback
+        self._selected_packages = None
 
         self.report = {
             'high_risks': [],
@@ -535,37 +537,42 @@ class APKAnalyzer:
         self.so_analyses = []
         self.call_graph = {'methods': [], 'callers': {}, 'callees': {}, 'native_methods': [], 'total_calls': 0, 'loaded_libs': []}
         self._java_file_count = 0  # build_call_graph 累计
-        # 黑名单: 这些包下的方法不导出 (对逆向无帮助)，命中即跳过全文读取
-        # 注意: 保留渗透常用库 (okhttp3/retrofit2/glide 等) 不黑名单
-        self._pkg_blacklist = [
+        # 黑名单: 这些包下的方法不导出 (对逆向无帮助)，遍历时直接剪掉目录树
+        # 注意: 保留渗透常用库 (okhttp3/retrofit2 等) 不黑名单
+        self._pkg_blacklist = (
             # ── Android / Dalvik / AndroidX
             'android.', 'androidx.', 'dalvik.', 'com.android.',
             # ── JDK 标准库
-            'java.', 'javax.', 'sun.', 'sun.misc.', 'com.sun.', 'jdk.', 'jdk.internal.',
+            'java.', 'javax.', 'sun.', 'com.sun.', 'jdk.',
+            # ── 整根第三方命名空间 (优先剪枝，避免进入海量子目录)
+            'org.', 'io.', 'antlr.',
             # ── Kotlin / KotlinX
-            'kotlin.', 'kotlinx.', 'kotlin.com.',
+            'kotlin.', 'kotlinx.',
             # ── XML / W3C / JSON 等基础
             'org.json.', 'org.xml.', 'org.w3c.', 'org.xmlpull.', 'org.jsoup.',
             # ── JUnit
             'junit.', 'org.junit.', 'org.hamcrest.',
-            # ── Apache commons (体积大, 渗透场景几乎不看)
-            'org.apache.', 'org.apache.commons.', 'org.apache.http.', 'org.apache.log4j.',
-            'org.apache.logging.', 'org.apache.maven.', 'org.apache.tools.',
-            # ── Google 系库 (Guava / Gson / Protobuf / Firebase / Material)
-            'com.google.android.material.', 'com.google.protobuf.',
-            'com.google.common.', 'com.google.gson.', 'com.google.firebase.',
-            'com.google.android.gms.', 'com.google.android.gms.flags.',
-            'com.google.android.libraries.', 'com.google.zxing.',
-            # ── Jackson / Netty / Slf4j
-            'com.fasterxml.jackson.', 'com.fasterxml.jackson.databind.',
-            'io.netty.', 'org.slf4j.', 'org.apache.logging.log4j.',
+            # ── Apache / Google 系库
+            'org.apache.', 'com.google.',
+            # ── JVM 框架 / 字节码 / 日志
+            'org.springframework.', 'org.bouncycastle.', 'org.aspectj.', 'org.hibernate.',
+            'org.jboss.', 'org.checkerframework.', 'org.codehaus.', 'org.quartz.',
+            'org.slf4j.', 'org.dom4j.', 'org.antlr.', 'org.joda.', 'org.yaml.',
+            'ch.qos.', 'net.bytebuddy.', 'net.logstash.',
+            'javassist.', 'lombok.', 'jodd.', 'jline.',
+            # ── 网络 / 序列化 / 数据库驱动
+            'com.fasterxml.jackson.', 'io.netty.', 'org.redisson.', 'org.postgresql.',
+            'com.mysql.', 'com.mchange.', 'com.rabbitmq.', 'com.thoughtworks.',
+            'com.twelvemonkeys.', 'com.googlecode.', 'oracle.', 'redis.clients.',
+            # ── 常见服务端依赖
+            'com.netflix.', 'com.alibaba.', 'com.baomidou.', 'com.caucho.',
+            'springfox.', 'freemarker.', 'reactor.', 'feign.', 'io.swagger.',
             # ── Square (okhttp/okio/retrofit 母公司内部代码, 但不黑名单 okhttp3/retrofit2 本身)
-            'com.squareup.', 'com.squareup.pollexor.', 'com.squareup.moshi.',
+            'com.squareup.',
             # ── React / EventBus / GreenRobot
-            'io.reactivex.', 'io.reactivex.rxjava3.', 'io.reactivex.functions.',
-            'org.greenrobot.', 'org.greenrobot.eventbus.', 'org.greenrobot.greendao.',
+            'io.reactivex.', 'org.greenrobot.',
             # ── Glide / Picasso (图像库内部实现, 渗透看外层调用足够)
-            'com.bumptech.', 'com.bumptech.glide.', 'com.squareup.picasso.',
+            'com.bumptech.',
             # ── Facebook / Bolts
             'com.facebook.', 'bolts.',
             # ── Sentry / Bugly / Crashlytics (上报 SDK 内部)
@@ -578,7 +585,7 @@ class APKAnalyzer:
             'org.eclipse.', 'org.mozilla.',
             # ── ASM / Bytecode 库
             'org.objectweb.asm.', 'org.ow2.asm.',
-        ]
+        )
 
         self._progress(0, '初始化')
         self._log(f'[+] 输出目录: {self.export_dir}')
@@ -589,6 +596,105 @@ class APKAnalyzer:
             self.log_callback(msg)
         else:
             print(msg)
+
+    def _is_blacklisted_package(self, package):
+        """判断包名是否位于黑名单前缀下，避免 android.foo 误匹配 androidfoo。"""
+        normalized = package.strip('.')
+        return bool(normalized) and f'{normalized}.'.startswith(self._pkg_blacklist)
+
+    def _blacklist_root(self, package):
+        """返回命中的最宽黑名单根，用于包名统计展示。"""
+        normalized = package.strip('.')
+        dotted = f'{normalized}.'
+        matches = [prefix.rstrip('.') for prefix in self._pkg_blacklist if dotted.startswith(prefix)]
+        return min(matches, key=len) if matches else None
+
+    def _is_selected_package(self, package, include_ancestors=False):
+        """判断包是否属于用户选择；遍历目录时可保留所选包的祖先目录。"""
+        if self._selected_packages is None:
+            return True
+        normalized = package.strip('.')
+        if not normalized:
+            return include_ancestors or '(default)' in self._selected_packages
+        for selected in self._selected_packages:
+            if normalized == selected or normalized.startswith(f'{selected}.'):
+                return True
+            if include_ancestors and selected.startswith(f'{normalized}.'):
+                return True
+        return False
+
+    def _source_root_package(self, root):
+        rel_root = os.path.relpath(root, self.sources_dir)
+        return '' if rel_root == '.' else '.'.join(Path(rel_root).parts)
+
+    def _should_scan_source_root(self, root):
+        package = self._source_root_package(root)
+        return self._is_selected_package(package)
+
+    def _prune_source_dirs(self, root, dirs):
+        """原地剪枝黑名单及未选择的目录树，返回本次跳过数量。"""
+        root_package = self._source_root_package(root)
+        root_parts = tuple(root_package.split('.')) if root_package else ()
+        kept_dirs = []
+        skipped = 0
+        for dirname in dirs:
+            child_package = '.'.join((*root_parts, dirname))
+            if (self._is_blacklisted_package(child_package)
+                    or not self._is_selected_package(child_package, include_ancestors=True)):
+                skipped += 1
+            else:
+                kept_dirs.append(dirname)
+        dirs[:] = kept_dirs
+        return skipped
+
+    def discover_source_packages(self):
+        """按两级根包统计源码文件，供扫描范围确认使用。"""
+        available_counts = {}
+        blacklisted_counts = {}
+        if not os.path.exists(self.sources_dir):
+            return [], []
+
+        for root, _, files in os.walk(self.sources_dir):
+            count = sum(1 for name in files if name.endswith(('.java', '.kt')))
+            if not count:
+                continue
+            rel_root = os.path.relpath(root, self.sources_dir)
+            parts = () if rel_root == '.' else Path(rel_root).parts
+            full_package = '.'.join(parts) if parts else '(default)'
+            blacklist_root = None if full_package == '(default)' else self._blacklist_root(full_package)
+            if blacklist_root:
+                blacklisted_counts[blacklist_root] = blacklisted_counts.get(blacklist_root, 0) + count
+            else:
+                package = '.'.join(parts[:2]) if parts else '(default)'
+                available_counts[package] = available_counts.get(package, 0) + count
+
+        order = lambda item: (-item[1], item[0])
+        available = sorted(available_counts.items(), key=order)
+        blacklisted = sorted(blacklisted_counts.items(), key=order)
+        return available, blacklisted
+
+    def select_source_packages(self):
+        """列出并确认扫描包；无回调的 CLI 模式默认扫描全部非黑名单包。"""
+        available, blacklisted = self.discover_source_packages()
+        self._log(
+            f'[*] 包名排查: 可扫描 {len(available)} 个根包, '
+            f'黑名单跳过 {len(blacklisted)} 个根包'
+        )
+        for package, count in available:
+            self._log(f'  [包] {package} ({count} 文件)')
+
+        if self.package_select_callback:
+            selected = self.package_select_callback(available, blacklisted)
+            valid = {package for package, _ in available}
+            self._selected_packages = frozenset(package for package in (selected or ()) if package in valid)
+        else:
+            self._selected_packages = None
+
+        selected_count = len(available) if self._selected_packages is None else len(self._selected_packages)
+        effective_packages = ([package for package, _ in available]
+                              if self._selected_packages is None else sorted(self._selected_packages))
+        self.report['findings']['selected_packages'] = effective_packages
+        self._log(f'[+] 将扫描 {selected_count} 个根包，其他包不读取源码')
 
     def _progress(self, percent, status=''):
         if self.progress_callback:
@@ -964,7 +1070,7 @@ class APKAnalyzer:
             if pkg_candidates:
                 # 排除 android/kotlin/java 等系统包
                 filtered = {p: c for p, c in pkg_candidates.items()
-                            if not any(p.startswith(bp.rstrip('.')) for bp in self._pkg_blacklist)}
+                            if not self._is_blacklisted_package(p)}
                 if filtered:
                     best = max(filtered, key=filtered.get)
                     self.report['findings']['package'] = best
@@ -1087,7 +1193,10 @@ class APKAnalyzer:
         if isinstance(pattern, str):
             pattern = re.compile(pattern, re.IGNORECASE)
 
-        for root, _, files in os.walk(search_dir):
+        for root, dirs, files in os.walk(search_dir):
+            self._prune_source_dirs(root, dirs)
+            if not self._should_scan_source_root(root):
+                continue
             for f in files:
                 if not f.endswith(file_exts):
                     continue
@@ -1106,12 +1215,36 @@ class APKAnalyzer:
                     continue
         return matches
 
+    def search_sources_multi(self, patterns, file_exts=('.java', '.kt', '.xml'), max_size=10*1024*1024):
+        """一次源码遍历同时执行多组正则，返回 key -> 匹配行列表。"""
+        keys = list(patterns)
+        compiled = {}
+        alternatives = []
+        for key in keys:
+            pattern = patterns[key]
+            source = pattern if isinstance(pattern, str) else pattern.pattern
+            source = re.sub(r'^\(\?i\)', '', source)
+            compiled[key] = re.compile(source, re.IGNORECASE)
+            alternatives.append(f'(?:{source})')
+        combined = re.compile('|'.join(alternatives), re.IGNORECASE)
+        matches = {key: [] for key in keys}
+        for fpath, lineno, line in self._iter_source_lines(file_exts, max_size):
+            if combined.search(line):
+                rendered = f'{fpath}:{lineno}: {line.strip()}'
+                for key, pattern in compiled.items():
+                    if pattern.search(line):
+                        matches[key].append(rendered)
+        return matches
+
     def _iter_source_lines(self, file_exts=('.java', '.kt', '.xml'), max_size=10*1024*1024):
         """流式遍历源码行 (生成器，绝不缓存) — yield (fpath, lineno, line)"""
         search_dir = self.sources_dir
         if not os.path.exists(search_dir):
             return
-        for root, _, files in os.walk(search_dir):
+        for root, dirs, files in os.walk(search_dir):
+            self._prune_source_dirs(root, dirs)
+            if not self._should_scan_source_root(root):
+                continue
             for f in files:
                 if not f.endswith(file_exts):
                     continue
@@ -1141,12 +1274,20 @@ class APKAnalyzer:
         path = r'(?:/[^\s"\'<>]*)?'
         url_pattern = rf'(?i)\b({protocol}://{host}{port}{path})'
 
-        matches = self.search_sources(url_pattern)
         urls = set()
-        for m in matches:
-            u = re.search(url_pattern, m.split(':', 1)[-1])
-            if u:
-                urls.add(u.group(1))
+        url_re = re.compile(url_pattern)
+        b64_re = re.compile(r'([A-Za-z0-9+/]{40,}={0,2})', re.IGNORECASE)
+        for _fpath, _lineno, line in self._iter_source_lines():
+            urls.update(match.group(1) for match in url_re.finditer(line))
+            for match in b64_re.finditer(line):
+                try:
+                    candidate = match.group(1)
+                    if len(candidate) % 4 == 0:
+                        decoded = base64.b64decode(candidate, validate=False).decode('utf-8', errors='ignore')
+                        if re.search(r'https?://', decoded):
+                            urls.add(f'[BASE64] {decoded.strip()}')
+                except Exception:
+                    pass
 
         # Scan manifest
         for manifest_candidate in [
@@ -1156,19 +1297,6 @@ class APKAnalyzer:
             if os.path.exists(manifest_candidate):
                 with open(manifest_candidate, 'r', encoding='utf-8', errors='ignore') as f:
                     urls.update(re.findall(url_pattern, f.read()))
-
-        # Base64 decode
-        b64_pat = r'(?i)([A-Za-z0-9+/]{40,}={0,2})'
-        for m in self.search_sources(b64_pat):
-            try:
-                cands = re.findall(r'[A-Za-z0-9+/=]+', m.split(':', 1)[-1])
-                for c in cands:
-                    if len(c) % 4 == 0:
-                        dec = base64.b64decode(c, validate=False).decode('utf-8', errors='ignore')
-                        if re.search(r'https?://', dec):
-                            urls.add(f'[BASE64] {dec.strip()}')
-            except Exception:
-                pass
 
         self.report['findings']['urls'] = sorted(urls)
         self._log(f'[+] 提取到 {len(urls)} 个 URL/IP')
@@ -1192,14 +1320,13 @@ class APKAnalyzer:
         }
         # 一次性编译所有 SDK 关键字正则
         all_kw = {kw: cat for cat, kws in sdks.items() for kw in kws}
-        combined_pat = re.compile('|'.join(re.escape(kw) for kw in all_kw), re.IGNORECASE)
         found = {}
         # 流式扫描: 逐行匹配，不缓存任何源码
         for fpath, _lineno, line in self._iter_source_lines(('.java', '.kt')):
-            for m in combined_pat.finditer(line):
-                kw = m.group(0).lower()
-                if kw in all_kw:
-                    found.setdefault(all_kw[kw], set()).add(kw)
+            lower_line = line.lower()
+            for kw, category in all_kw.items():
+                if kw in lower_line:
+                    found.setdefault(category, set()).add(kw)
         for cat, vals in found.items():
             self.report['medium_risks'].append(f'检测到 {cat} SDK: {", ".join(sorted(vals))}')
         self.report['findings']['sdk'] = {k: list(v) for k, v in found.items()}
@@ -1225,8 +1352,8 @@ class APKAnalyzer:
             'SSL 绕过':                             r'onReceivedSslError.*proceed',
             '空 TrustManager':                      r'checkServerTrusted',
         }
-        for name, pat in apis.items():
-            matches = self.search_sources(pat)
+        matches_by_api = self.search_sources_multi(apis)
+        for name, matches in matches_by_api.items():
             if matches:
                 self.report['high_risks'].append(f'{name} ({len(matches)} 处)')
                 self.report['findings'].setdefault('dangerous_apis', {})[name] = matches[:5]
@@ -1650,9 +1777,8 @@ class APKAnalyzer:
 
         methods = []
         loaded_libs = set()
-        skipped_blacklist = 0
+        skipped_blacklist_dirs = 0
         lib_pat = re.compile(r'System\.(?:loadLibrary|load)\s*\(\s*"([^"]+)"\s*\)')
-        pkg_pat = re.compile(r'^package\s+([\w.]+)\s*;', re.MULTILINE)
         cls_head_pat = re.compile(r'(?:public\s+)?(?:class|interface|enum)\s+(\w+)')
         java_file_count = 0
         total_call_pairs = 0
@@ -1660,8 +1786,12 @@ class APKAnalyzer:
         callers = defaultdict(set)
         callees = defaultdict(set)
         MAX_SOURCE_BYTES = 5 * 1024 * 1024  # 单文件 >5MB 跳过 body 扫描，避免巨型生成类爆内存
-        # 单文件单遍处理: 黑名单文件只读头部判定后跳过全文，非黑名单才扫全文
-        for root, _, files in os.walk(self.sources_dir):
+        # JADX 的目录结构与包名一致。直接剪掉黑名单目录树，目录内文件不会被打开或枚举。
+        for root, dirs, files in os.walk(self.sources_dir):
+            skipped_blacklist_dirs += self._prune_source_dirs(root, dirs)
+            if not self._should_scan_source_root(root):
+                continue
+
             for f in files:
                 if not f.endswith('.java'):
                     continue
@@ -1670,34 +1800,18 @@ class APKAnalyzer:
                     fsize = os.path.getsize(fpath)
                 except OSError:
                     continue
-                # 先读前 30 行做 package 判定 (避免读大文件全文)
+                # 非黑名单文件只打开、读取一次。
                 try:
                     with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
-                        head_lines = [fh.readline() for _ in range(30)]
+                        lines = fh.readlines()
                 except Exception:
                     continue
                 java_file_count += 1
-                head_blob = ''.join(head_lines)
-                pkg_m = pkg_pat.search(head_blob)
-                pkg = (pkg_m.group(1) + '.') if pkg_m else ''
-                # 黑名单判定: 命中即跳过全文读取 (大头 android/java/kotlin 等直接跳过)
-                full_cls_prefix = pkg
-                is_blacklisted = any(full_cls_prefix.startswith(bp) for bp in self._pkg_blacklist)
-                if is_blacklisted:
-                    skipped_blacklist += 1
-                    # 黑名单文件仍扫前 30 行的 loadLibrary (用于 native 检测)，不读全文
-                    loaded_libs.update(lib_pat.findall(head_blob))
-                    continue
-                # 非黑名单: 读取全文
-                try:
-                    with open(fpath, 'r', encoding='utf-8', errors='ignore') as fh:
-                        lines = head_lines + fh.readlines()
-                except Exception:
-                    continue
                 # 顺便扫 loadLibrary (仅在合理大小时扫全文，否则跳过尾部)
-                loaded_libs.update(lib_pat.findall(head_blob))
                 if fsize <= MAX_SOURCE_BYTES:
-                    loaded_libs.update(lib_pat.findall(''.join(lines[30:])))
+                    loaded_libs.update(lib_pat.findall(''.join(lines)))
+                else:
+                    loaded_libs.update(lib_pat.findall(''.join(lines[:30])))
                 rel = os.path.relpath(fpath, self.sources_dir)
                 cm = cls_head_pat.search('\n'.join(lines[:20]))
                 cls = cm.group(1) if cm else f.replace('.java', '')
@@ -1741,7 +1855,10 @@ class APKAnalyzer:
 
         self._java_file_count = java_file_count
         native_m = [m for m in methods if m['is_native']]
-        self._log(f'  [+] 总计 {len(methods)} 个方法, 其中 {len(native_m)} 个 native (黑名单过滤 {skipped_blacklist} 个)')
+        self._log(
+            f'  [+] 分析 {java_file_count} 个 Java 文件, 共 {len(methods)} 个方法, '
+            f'其中 {len(native_m)} 个 native (包过滤跳过 {skipped_blacklist_dirs} 个目录树)'
+        )
 
         # 3) set → list (一次性转换，无中间双倍 list)
         callers = {k: list(v) for k, v in callers.items()}
@@ -1771,13 +1888,16 @@ class APKAnalyzer:
             (r'(?i)(token)\s*[:=]\s*["\']?([^\s"\']{6,})', '硬编码 Token'),
             (r'Log\.\w\s*\([^,]+,\s*["\'].*(?:token|password|secret|key)', '日志泄露敏感信息'),
         ]
-        for pat, desc in patterns:
-            matches = self.search_sources(pat)
+        named_patterns = {desc: pat for pat, desc in patterns}
+        named_patterns['__all_secrets__'] = r'(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*["\']?([^\s"\']+)'
+        matches_by_pattern = self.search_sources_multi(named_patterns)
+        for _pat, desc in patterns:
+            matches = matches_by_pattern[desc]
             if matches:
                 self.report['high_risks'].append(f'{desc} ({len(matches)} 处)')
                 self.report['findings'].setdefault('secret_leaks', {})[desc] = matches[:5]
 
-        secrets = self.search_sources(r'(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*["\']?([^\s"\']+)')
+        secrets = matches_by_pattern['__all_secrets__']
         if secrets:
             os.makedirs(self._sec_dir, exist_ok=True)
             with open(os.path.join(self._sec_dir, 'secrets.md'), 'w', encoding='utf-8') as f:
@@ -2312,6 +2432,9 @@ class APKAnalyzer:
         # Phase 3.5: 基础元数据 (包名/版本 — 始终执行)
         self._extract_basic_metadata()
 
+        # Phase 3.6: 确认源码扫描包；GUI 15 秒无操作时自动选择全部非黑名单包
+        self.select_source_packages()
+
         # Phase 4: Security scan (扫描 Manifest 仅 APK; 其余通用)
         if self.enable_scan:
             if self.is_apk_like:
@@ -2539,6 +2662,10 @@ def run_gui():
             "log":"运行日志","lang":"语言:","theme":"主题:",
             "done":"分析全部完成！","fail":"分析失败","sel_apk":"请先选择文件",
             "apk_missing":"文件不存在","jadx_not_found":"未找到 JADX，请手动指定",
+            "pkg_title":"选择源码扫描包","pkg_available":"可扫描包",
+            "pkg_blocked":"黑名单（不会读取）","pkg_select_all":"全选",
+            "pkg_clear":"清空","pkg_confirm":"分析所选",
+            "pkg_countdown":"秒后自动全选并继续",
         },
         "en": {
             "title":"JADX AI Analyzer","ready":"Ready","running":"Running...",
@@ -2552,6 +2679,10 @@ def run_gui():
             "log":"Log","lang":"Language:","theme":"Theme:",
             "done":"Analysis complete!","fail":"Analysis failed","sel_apk":"Select a file first",
             "apk_missing":"File not found","jadx_not_found":"JADX not found, please specify manually",
+            "pkg_title":"Select source packages","pkg_available":"Available packages",
+            "pkg_blocked":"Blacklist (not read)","pkg_select_all":"Select all",
+            "pkg_clear":"Clear","pkg_confirm":"Analyze selected",
+            "pkg_countdown":"s until all packages are selected automatically",
         },
     }
 
@@ -2749,6 +2880,129 @@ def run_gui():
             done.wait()
             return result['continue']
 
+        def _select_packages(self, available, blacklisted):
+            """在主线程显示包选择窗口，工作线程等待用户选择或 15 秒自动继续。"""
+            if not available:
+                return set()
+
+            done = threading.Event()
+            result = {'selected': {package for package, _ in available}}
+
+            def _show():
+                dialog = tk.Toplevel(self.master)
+                dialog.title(self.l['pkg_title'])
+                dialog.transient(self.master)
+                dialog.grab_set()
+                dialog.geometry('780x520')
+                dialog.minsize(680, 420)
+
+                outer = ttk.Frame(dialog, padding=12)
+                outer.pack(fill=tk.BOTH, expand=True)
+
+                countdown_var = tk.StringVar()
+                ttk.Label(outer, textvariable=countdown_var).pack(anchor=tk.W, pady=(0, 8))
+
+                lists = ttk.Frame(outer)
+                lists.pack(fill=tk.BOTH, expand=True)
+                lists.columnconfigure(0, weight=3)
+                lists.columnconfigure(1, weight=2)
+                lists.rowconfigure(1, weight=1)
+
+                ttk.Label(lists, text=f'{self.l["pkg_available"]} ({len(available)})').grid(
+                    row=0, column=0, sticky=tk.W
+                )
+                ttk.Label(lists, text=f'{self.l["pkg_blocked"]} ({len(blacklisted)})').grid(
+                    row=0, column=1, sticky=tk.W, padx=(10, 0)
+                )
+
+                available_frame = ttk.Frame(lists)
+                blocked_frame = ttk.Frame(lists)
+                available_frame.grid(row=1, column=0, sticky=tk.NSEW, pady=(4, 0))
+                blocked_frame.grid(row=1, column=1, sticky=tk.NSEW, padx=(10, 0), pady=(4, 0))
+
+                available_scroll = ttk.Scrollbar(available_frame, orient=tk.VERTICAL)
+                blocked_scroll = ttk.Scrollbar(blocked_frame, orient=tk.VERTICAL)
+                available_list = tk.Listbox(
+                    available_frame, selectmode=tk.EXTENDED, exportselection=False,
+                    yscrollcommand=available_scroll.set,
+                )
+                blocked_list = tk.Listbox(
+                    blocked_frame, selectmode=tk.BROWSE, exportselection=False,
+                    yscrollcommand=blocked_scroll.set,
+                )
+                available_scroll.config(command=available_list.yview)
+                blocked_scroll.config(command=blocked_list.yview)
+                available_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                blocked_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+                available_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+                blocked_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+                for package, count in available:
+                    available_list.insert(tk.END, f'{package}  ({count})')
+                for package, count in blacklisted:
+                    blocked_list.insert(tk.END, f'{package}  ({count})')
+
+                buttons = ttk.Frame(outer)
+                buttons.pack(fill=tk.X, pady=(10, 0))
+
+                closed = {'value': False}
+                timer_id = {'value': None}
+
+                def _finish(select_all=False):
+                    if closed['value']:
+                        return
+                    closed['value'] = True
+                    if timer_id['value'] is not None:
+                        try:
+                            dialog.after_cancel(timer_id['value'])
+                        except tk.TclError:
+                            pass
+                    if select_all:
+                        indexes = range(len(available))
+                    else:
+                        indexes = available_list.curselection()
+                    result['selected'] = {available[index][0] for index in indexes}
+                    dialog.grab_release()
+                    dialog.destroy()
+                    done.set()
+
+                def _select_all():
+                    available_list.selection_set(0, tk.END)
+
+                def _clear():
+                    available_list.selection_clear(0, tk.END)
+
+                ttk.Button(buttons, text=self.l['pkg_select_all'], command=_select_all).pack(side=tk.LEFT)
+                ttk.Button(buttons, text=self.l['pkg_clear'], command=_clear).pack(side=tk.LEFT, padx=6)
+                ttk.Button(buttons, text=self.l['pkg_confirm'], command=_finish).pack(side=tk.RIGHT)
+
+                remaining = {'value': 15}
+
+                def _tick():
+                    if closed['value']:
+                        return
+                    countdown_var.set(f'{remaining["value"]} {self.l["pkg_countdown"]}')
+                    if remaining['value'] <= 0:
+                        _select_all()
+                        _finish(select_all=True)
+                        return
+                    remaining['value'] -= 1
+                    timer_id['value'] = dialog.after(1000, _tick)
+
+                dialog.protocol('WM_DELETE_WINDOW', lambda: _finish(select_all=True))
+                _tick()
+
+            def _show_safe():
+                try:
+                    _show()
+                except Exception as exc:
+                    self._log(f'[-] 包选择窗口打开失败，自动扫描全部非黑名单包: {exc}')
+                    done.set()
+
+            self.master.after(0, _show_safe)
+            done.wait()
+            return result['selected']
+
         def _update_results(self, report, export_dir, so_analyses):
             def _do():
                 self.high_var.set(f'  {self.l["high"]} {len(report.get("high_risks",[]))}')
@@ -2890,6 +3144,7 @@ def run_gui():
                             enable_so=self.so_var.get(),
                             progress_callback=self._progress, log_callback=self._log,
                             packer_confirm_callback=self._confirm_packer_continue,
+                            package_select_callback=self._select_packages,
                         )
                         last_report = self.analyzer.run()
                         last_export_dir = self.analyzer.export_dir
