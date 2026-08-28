@@ -98,6 +98,8 @@ python jadx_ai_analyzer.py target.apk --no-smali
 apk                  APK 文件路径；配合 --batch 时为 APK 目录
 -o, --output         输出目录，默认 export_for_ai
 --jadx               指定 JADX 可执行文件路径
+--cfr                指定 cfr.jar 完整路径（默认自动查找 bin/cfr.jar）
+--decompiler         反编译器策略: auto(默认, jar/class 优先 CFR 退 JADX) / cfr / jadx
 --batch              批量分析目录中的所有 .apk 文件
 --no-smali           跳过 Smali 导出
 --no-scan            跳过安全扫描

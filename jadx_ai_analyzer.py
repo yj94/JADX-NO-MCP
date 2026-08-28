@@ -23,6 +23,10 @@ PACKER_RULES = json.loads('{"360\\u52a0\\u56fa":{"sopath":["assets/libjiagu.so"]
 SUPPORTED_EXTS = {'.apk', '.jar', '.aar', '.dex', '.class', '.zip', '.xapk', '.smali'}
 # 仅 APK 类文件才有的特性 (Manifest, lib/, 加固检测等)
 APK_LIKE_EXTS = {'.apk', '.xapk', '.zip'}
+# 纯 Java 字节码类型: 优先用 CFR (bin/cfr.jar) 反编译，比 JADX 快得多且结果更干净
+CFR_PREFERRED_EXTS = {'.jar', '.class'}
+# 可选反编译器: auto=jar/class 优先 CFR 退 JADX; cfr=强制 CFR(失败退 JADX); jadx=始终 JADX
+DECOMPILER_CHOICES = ('auto', 'cfr', 'jadx')
 
 class AnalysisStopped(Exception):
     pass
@@ -494,6 +498,7 @@ class APKAnalyzer:
         return ext or '.unknown'
 
     def __init__(self, apk_path, output_dir=None, jadx_path=None,
+                 decompiler='auto', cfr_path=None,
                  enable_smali=False, enable_scan=True, enable_so=True,
                  progress_callback=None, log_callback=None,
                  packer_confirm_callback=None, package_select_callback=None):
@@ -516,6 +521,11 @@ class APKAnalyzer:
         self.native_dir = os.path.join(self.export_dir, 'native_analysis')
         self._sec_dir = os.path.join(self.export_dir, 'security')
 
+        # 选择反编译器: 仅接受 auto/cfr/jadx，非法值回退 auto
+        self.decompiler = (decompiler or 'auto').strip().lower()
+        if self.decompiler not in DECOMPILER_CHOICES:
+            self.decompiler = 'auto'
+        self.cfr_cmd = self._find_cfr(cfr_path)
         self.jadx_cmd = self._find_jadx(jadx_path)
         self.enable_smali = enable_smali
         self.enable_scan = enable_scan
@@ -754,6 +764,149 @@ class APKAnalyzer:
                     continue
         return None
 
+    # ── CFR (Java 专用反编译器) ──────────────
+
+    def _find_java(self):
+        """定位可用的 java 命令"""
+        if getattr(self, '_java_cmd', None):
+            return self._java_cmd
+        for cand in (shutil.which('java'), os.environ.get('JAVA_HOME', '')):
+            if cand:
+                base = os.path.join(cand, 'bin', 'java')
+                if cand == shutil.which('java') and os.path.isfile(cand):
+                    base = cand
+                elif os.path.isfile(base):
+                    base = base
+                else:
+                    continue
+                try:
+                    subprocess.run([base, '-version'], capture_output=True, text=True, timeout=20)
+                    self._java_cmd = base
+                    return base
+                except Exception:
+                    continue
+        # JAVA_HOME 单独再试一次
+        jh = os.environ.get('JAVA_HOME')
+        if jh:
+            base = os.path.join(jh, 'bin', 'java')
+            if os.path.isfile(base):
+                try:
+                    subprocess.run([base, '-version'], capture_output=True, text=True, timeout=20)
+                    self._java_cmd = base
+                    return base
+                except Exception:
+                    pass
+        return None
+
+    def _find_cfr(self, user_path=None):
+        """定位 cfr.jar (bin/cfr.jar / lib/cfr.jar / 脚本同目录 / PATH)"""
+        base_dir = Path(sys.argv[0]).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
+        if user_path:
+            up = Path(user_path)
+            if up.exists():
+                return str(up)
+        for cand in [base_dir / 'bin' / 'cfr.jar', base_dir / 'lib' / 'cfr.jar', base_dir / 'cfr.jar']:
+            if cand.exists():
+                return str(cand)
+        found = shutil.which('cfr.jar')
+        return found if found else None
+
+    def run_cfr(self):
+        """用 CFR 反编译纯 Java 字节码 (.jar / .class)，比 JADX 快且输出干净"""
+        self._progress(5, '检查 CFR')
+        if getattr(self, 'cfr_cmd', None):
+            self._log(f'[*] CFR: {self.cfr_cmd}')
+        else:
+            self._log('[!] 未找到 cfr.jar (bin/cfr.jar)，改用 JADX')
+            return False
+        java_cmd = self._find_java()
+        if not java_cmd:
+            self._log('[!] 未找到 Java，CFR 无法运行，改用 JADX')
+            return False
+        if self.file_ext not in CFR_PREFERRED_EXTS:
+            self._log(f'[*] 文件类型 {self.file_ext} 不适用 CFR，改用 JADX')
+            return False
+
+        try:
+            os.makedirs(self.sources_dir, exist_ok=True)
+        except OSError as e:
+            self._log(f'[-] 无法创建源码目录: {e}')
+            return False
+
+        cmd = [java_cmd, '-jar', self.cfr_cmd,
+               '--outputdir', self.sources_dir,
+               '--silent', 'true',
+               self.apk_path]
+        self._log('[*] CFR 反编译中 ({})...'.format(os.path.basename(self.apk_path)))
+        self._progress(10, 'CFR 反编译中')
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding='utf-8', errors='replace',
+                                    bufsize=1, creationflags=0)
+        except FileNotFoundError as e:
+            self._log(f'[-] CFR 启动失败: {e}，改用 JADX')
+            return False
+        except OSError as e:
+            self._log(f'[-] CFR 启动失败: {e}，改用 JADX')
+            return False
+
+        # 流式读取，防止大 jar 缓存撑爆内存
+        last_lines = []
+        try:
+            with proc.stdout:
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    last_lines.append(line)
+                    if len(last_lines) > 30:
+                        last_lines.pop(0)
+            try:
+                returncode = proc.wait(timeout=900)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._log('[-] CFR 反编译超时 (15 分钟)，改用 JADX')
+                return False
+        except Exception as e:
+            self._log(f'[-] CFR 运行异常: {e}')
+            return False
+
+        # 清理 CFR 的 summary.txt 附加文件
+        summary = os.path.join(self.sources_dir, 'summary.txt')
+        if os.path.exists(summary):
+            try:
+                os.remove(summary)
+            except Exception:
+                pass
+
+        # 检查产出
+        java_count = 0
+        if os.path.isdir(self.sources_dir):
+            for _, _, fs in os.walk(self.sources_dir):
+                java_count += sum(1 for f in fs if f.endswith('.java'))
+        if returncode != 0 or java_count == 0:
+            self._log(f'[-] CFR 未产出 Java 源码 (rc={returncode})，改用 JADX')
+            if last_lines:
+                self._log('  CFR 输出: ' + last_lines[-1])
+            return False
+        self._log(f'[+] CFR 生成 {java_count} 个 Java 源文件')
+        self._progress(40, f'反编译完成 ({java_count} 文件)')
+        return True
+
+    def run_decompiler(self):
+        """反编译调度: JAR/CLASS 优先 CFR (快)，失败回退 JADX；其余类型走 JADX"""
+        if self.decompiler == 'cfr' or (self.decompiler == 'auto' and self.file_ext in CFR_PREFERRED_EXTS):
+            ok = self.run_cfr()
+            if ok:
+                return True
+            self._log('[*] CFR 失败，回退 JADX 反编译...')
+            return self.run_jadx()
+        # auto 非 jar/class 或显式 jadx → 直接用 JADX
+        return self.run_jadx()
+
     # ── JADX 反编译 ────────────────────────
 
     def run_jadx(self):
@@ -787,8 +940,11 @@ class APKAnalyzer:
             '-d', self.export_dir,
             '--no-replace-consts',
             '--threads-count', str(threads_count),
-            self.apk_path,
         ]
+        # 非 APK 类文件 (jar/class/dar等) 无需解码资源，加 --no-res 提速
+        if not self.is_apk_like:
+            cmd.append('--no-res')
+        cmd.append(self.apk_path)
         use_shell = platform.system() == 'Windows' and self.jadx_cmd.endswith('.bat')
         if use_shell:
             cmd = ['cmd', '/c'] + cmd
@@ -2416,10 +2572,10 @@ class APKAnalyzer:
         if self.enable_scan and self.is_apk_like:
             self.detect_packer()
 
-        # Phase 1: JADX decompile (Java)
-        ok = self.run_jadx()
+        # Phase 1: 反编译 (JAR/CLASS 优先 CFR，其余走 JADX)
+        ok = self.run_decompiler()
         if not ok:
-            self._log('[!] JADX 反编译未完成，但继续后续分析')
+            self._log('[!] 反编译未完成，但继续后续分析')
 
         # Phase 2: Smali (仅 APK 类文件)
         if self.enable_smali and self.is_apk_like:
@@ -2606,6 +2762,8 @@ def run_cli(args):
                 apk_path=apk,
                 output_dir=args.output,
                 jadx_path=args.jadx,
+                decompiler=args.decompiler,
+                cfr_path=args.cfr,
                 enable_smali=False,
                 enable_scan=not args.no_scan,
                 enable_so=not args.no_so,
@@ -2662,6 +2820,9 @@ def run_gui():
             "log":"运行日志","lang":"语言:","theme":"主题:",
             "done":"分析全部完成！","fail":"分析失败","sel_apk":"请先选择文件",
             "apk_missing":"文件不存在","jadx_not_found":"未找到 JADX，请手动指定",
+            "decompiler":"反编译器:","decomp_auto":"auto (JAR→CFR, 其余→JADX)",
+            "decomp_cfr":"CFR (JAR/CLASS, 更快)","decomp_jadx":"JADX (全部)",
+            "cfr_auto":"自动检测 bin/cfr.jar",
             "pkg_title":"选择源码扫描包","pkg_available":"可扫描包",
             "pkg_blocked":"黑名单（不会读取）","pkg_select_all":"全选",
             "pkg_clear":"清空","pkg_confirm":"分析所选",
@@ -2679,6 +2840,9 @@ def run_gui():
             "log":"Log","lang":"Language:","theme":"Theme:",
             "done":"Analysis complete!","fail":"Analysis failed","sel_apk":"Select a file first",
             "apk_missing":"File not found","jadx_not_found":"JADX not found, please specify manually",
+            "decompiler":"Decompiler:","decomp_auto":"auto (JAR→CFR, others→JADX)",
+            "decomp_cfr":"CFR (JAR/CLASS, faster)","decomp_jadx":"JADX (all)",
+            "cfr_auto":"auto-detect bin/cfr.jar",
             "pkg_title":"Select source packages","pkg_available":"Available packages",
             "pkg_blocked":"Blacklist (not read)","pkg_select_all":"Select all",
             "pkg_clear":"Clear","pkg_confirm":"Analyze selected",
@@ -2743,6 +2907,12 @@ def run_gui():
             self.jadx_entry = ttk.Entry(ig, textvariable=self.jadx_var, state="readonly")
             self.jadx_entry.grid(row=1, column=1, sticky=tk.EW, padx=5, pady=(4,0))
             ttk.Button(ig, text=self.l["change"], command=self._browse_jadx).grid(row=1, column=2, pady=(4,0))
+            ttk.Label(ig, text=self.l["decompiler"]).grid(row=2, column=0, sticky=tk.W, pady=(4,0))
+            self.decomp_cb = ttk.Combobox(ig, values=["auto", "cfr", "jadx"],
+                                          state="readonly", width=16)
+            self.decomp_cb.set("auto")
+            self.decomp_cb.grid(row=2, column=1, sticky=tk.EW, padx=5, pady=(4,0))
+            ttk.Label(ig, text=self.l["cfr_auto"], foreground="gray").grid(row=2, column=2, sticky=tk.W, pady=(4,0), padx=(5,0))
             ig.columnconfigure(1, weight=1)
 
             # ── 选项区 ──
@@ -3139,6 +3309,8 @@ def run_gui():
                         self.analyzer = APKAnalyzer(
                             apk_path=apk_path, output_dir="export_for_ai",
                             jadx_path=self.jadx_var.get().strip() or None,
+                            decompiler=self.decomp_cb.get() or "auto",
+                            cfr_path=None,
                             enable_smali=self.smali_var.get(),
                             enable_scan=self.scan_var.get(),
                             enable_so=self.so_var.get(),
@@ -3223,6 +3395,8 @@ def main():
                   %(prog)s target.apk --no-scan           # 仅逆向导出，不做安全扫描
                   %(prog)s apk/ --batch                   # 批量分析目录下所有文件
                   %(prog)s target.jar --jadx {jadx_example} --no-so  # 指定 JADX，跳过 SO
+                  %(prog)s target.jar --decompiler cfr --no-so # JAR 用 CFR 反编译 (更快)
+                  %(prog)s target.jar --decompiler jadx      # 强制用 JADX 反编译 JAR
                   %(prog)s                               # 启动 GUI
             '''),
         )
@@ -3232,6 +3406,10 @@ def main():
                             help='输出目录 (默认: export_for_ai)')
         parser.add_argument('--jadx', default=None,
                             help='指定 JADX 可执行文件路径')
+        parser.add_argument('--cfr', default=None,
+                            help='指定 cfr.jar 完整路径 (默认自动查找 bin/cfr.jar)')
+        parser.add_argument('--decompiler', default='auto', choices=DECOMPILER_CHOICES,
+                            help='反编译器策略: auto(默认, jar/class 优先 CFR 退 JADX)/cfr(强制 CFR)/jadx(始终 JADX)')
         parser.add_argument('--batch', action='store_true',
                             help='批量模式: 目录, 分析所有 .apk/.xapk/.jar/.aar/.dex/.class/.zip/.smali 文件')
         parser.add_argument('--no-smali', action='store_true',

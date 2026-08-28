@@ -98,6 +98,8 @@ Note: Smali export is available through the GUI option. The current CLI flag onl
 apk                  APK file path, or APK directory when --batch is used
 -o, --output         Output directory, default: export_for_ai
 --jadx               Custom JADX executable path
+--cfr                Path to cfr.jar (default: auto-detect bin/cfr.jar)
+--decompiler         auto( jar/class -> CFR, falls back to JADX) / cfr / jadx
 --batch              Analyze all .apk files in a directory
 --no-smali           Skip Smali export
 --no-scan            Skip security scanning
